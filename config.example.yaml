@@ -173,6 +173,8 @@ backends:
   svc:
     backend: command
     command: null               # 可用 {src} {dst} {ref} {model_dir} {f0} {mix_ratio} {chunk_index}
+                                # 另有 {phase0}（跨分片连续相位弧度，整曲曲线逐样本累加口径）
+                                # 与 {start}（分片起点绝对秒，审计用）；分片后端请用 {phase0} 保证相位连续
     module: null
     params: {}
     supports_external_f0: true  # bool：必须为 true；否则 P6 会拒绝并提示改用歌词编辑旁路

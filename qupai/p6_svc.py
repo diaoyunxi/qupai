@@ -95,6 +95,16 @@ def run(ctx: Context) -> dict:
         vocals_new = np.zeros(len(vocals), dtype=np.float32)
         processed = 0
         skipped_silent = 0
+        # 跨分片相位连续性：框架按「逐样本累加」口径维护全局累计相位，
+        # 作为 phase0 传给后端；wrapper 必须用同一口径（qupai/utils/math_svc_core.py）。
+        # 对照实验里「左端点累计 vs 逐样本累加」差 44.6 rad（7.1 周期），
+        # 错口径下片间相关 -0.09，crossfade 只掩盖不修相位。
+        from .utils import math_svc_core as msc
+
+        # 唯一权威口径：整曲曲线按绝对秒逐样本插值后的累计相位。
+        # 不按「分片 f0_vals 标量累加」——spans 之间有未改区间，标量累加会漏掉
+        # 那段曲线的相位；也不按左端点帧值累计（实测差 44.6 rad / 7.1 周期）。
+        full_f0_s, _ = msc.interp_f0_to_samples(curve, hop_s, sr, len(aligned))
         f0_expected_frames = 0
         f0_from_curve_frames = 0
         f0_padded_frames = 0
@@ -124,6 +134,10 @@ def run(ctx: Context) -> dict:
                     ctx.logger.warning(
                         "SVC 分片 %.2f~%.2fs 的 f0 曲线缺 %d 帧，按 0 补齐（不静默截断）",
                         cs, ce, missing)
+                # phase0 = 整曲曲线逐样本累加到本分片起点（含 spans 之间的
+                # 未改区间），跨分片相位严格连续；wrapper 从它开始按分片
+                # 曲线累加，边界最多差 1 帧插值量级（<< 44.6 rad）。
+                phase0 = msc.accumulate_phase(full_f0_s[:s0], sr)
                 if len(seg) == 0 or rms(seg) < 1e-5:
                     # 空/近静音分片没有可转换的音频：明确计数 + 写 review，
                     # 不再像旧实现那样一个 continue 就无声无息丢掉改词片段。
@@ -141,6 +155,8 @@ def run(ctx: Context) -> dict:
                     "f0": adapter.f0_curve_path() if isinstance(adapter, CommandAdapter) else "",
                     "chunk_index": processed,
                     "mix_ratio": mix_ratio,
+                    "phase0": phase0,             # 跨分片连续相位的唯一权威口径
+                    "start": cs,                  # 分片起点绝对秒（审计用）
                 }
                 save_audio(inputs["src"], seg, sr)
                 # 关键：关闭自动 f0 预测与自动变调，变调 key=0；否则 TTS 语气会覆盖原旋律

@@ -666,7 +666,11 @@ python -m pytest -q
 17. E 组（`tests/test_group_e.py`）：未预期异常写 `failed/error_type` 并包装成 `QupaiError`、
     不残留上次 `done`、Ctrl+C 与 `StageCancelled` 写 `cancelled`、`stage_timer` 覆盖
     `BaseException`、损坏 state.json 自愈后 `run()` 不再抛 TypeError、CLI 兜底返回 2、
-    `doctor` 列出阶段状态/非 done/链路未完成并给 `incomplete` 判定。
+    `doctor` 列出阶段状态/非 done/链路未完成并给 `incomplete` 判定；
+18. 数学 SVC（`tests/test_math_svc.py`、`tests/test_math_svc_integration.py`）：
+    相位口径一致/左端点口径对照、f0=0 哨兵不跨段插值、增益插值消阶跃、反射系数域稳定与
+    凸组合、清音支路不带源 f0、输出 f0 跟随注入、八度反证、mix_ratio 真旋钮、谐波权重连续、
+    wrapper 缺 `--phase0` 报错、P6 集成把 passthrough 翻成 false、第 4 层可证伪工具跑通。
 
 ## 本次加固（相对初版）
 
@@ -995,6 +999,84 @@ state 里留 `p3=failed`/`p4=cancelled` 时 `doctor` 明确列出非 done 与未
 改词段是否像在唱歌。`quality_report.json` 的 `verdict` 对无权重兜底/复制冒充一律给
 `demo_only`，并明确写「产物只能用于验证链路，不能当成品」。任何「P6 exit=0」
 都不等于「成品是唱出来的」。
+
+## 数学 SVC 模拟器（仅用于验证 P6 契约）
+
+`examples/math_svc.py` + `qupai/utils/math_svc_core.py` 是**确定性 DSP**，不是 SVC 模型，
+不含任何权重、不产真人嗓音。用途只有一个：把 P6 那格填满，让
+「输出旋律是否跟随注入的 f0 曲线」这件事**可证伪**，并把 `svc_effect_check`
+从 `passthrough=true` 翻成 `false`。它不改变框架的验证边界：
+`f0_usage_check.json` 的 `pitch_verified_by_framework` 仍是 `false`。
+
+### 骨架（source–filter + 相位累加）
+
+```
+源干声 x[n] --LPC/反射系数--> 1/A_k(z)（谱包络、咬字）
+注入曲线 f0[k] (100fps) --分段插值--> f0(n) --相位累加--> φ[n]
+目标激励 e_h[n] = Σ_h h^{-β}·sigmoid((f_nyq−h·f0)/Δ)·sin(h·φ[n]+θ_h)
+y[n] = (1/A_k(z)) · (g(n)·e_h[n])      # g 逐样本插值
+```
+
+源 f0 不进入合成链，`key_shift` 在结构里没有位置，所以 `key=0` 是数学事实而非开关。
+
+### 对照实验暴露的 3 处硬错误（已修）
+
+| 原方案 | 实测问题 | 现在 |
+| --- | --- | --- |
+| 清音支路保留原始残差 `e[n]` | 把源 169.8Hz 带回输出（ACF 峰 0.887，噪声支路仅 0.196）；且让噪声过源包络 `1/A` 会被染回 180Hz（实测峰 0.725） | 清音只走确定性白噪声，**绕过源 LPC 包络**；voiced↔unvoiced 用 ~3ms 软权重过渡 |
+| 分片相位「从曲线累计」口径歧义 | 左端点累计 vs 逐样本累加差 44.6 rad（7.1 周期），错口径下片间相关 −0.09、10ms crossfade 后 rms 仍凹陷 0.834 | 框架按**整曲曲线**逐样本累加到分片起点，作为 `{phase0}` 唯一权威口径传给 wrapper；框架与 wrapper 共用 `math_svc_core`。wrapper 缺 `--phase0` 直接报错，不静默从 0 开始 |
+| `A(z/ρ)` 缺稳定约束 | ρ=1.02 极点越界，ρ=1.05 在 0.427s 递归溢出，峰值归一完全失效 | 不做 z/ρ 缩放；共振峰/音色变换在**反射系数域凸组合**（|k|<1 天然稳定），并有瞬时稳定断言与递归溢出抛错，不靠归一掩盖 |
+
+### 另 6 处补写
+
+- **`f0=0` 是哨兵**：只在连续 voiced 段内独立插值，段边界用端点常数，不跨 0 滑音（否则 10ms 内 166→0 的假滑音）
+- **`g[k]` 逐样本插值**：实测阶跃 1.165 → 0.0026；真歌实测 `gain_step_max=0.00026`
+- **`H_timbre` 去掉**：时域版无 f 轴；`mix_ratio` 改接**激励域 β** 与**反射系数凸组合到参考音色**（`--ref` 估平均反射系数），是真旋钮，λ 越大越像参考、咬字越糊
+- **谐波数不再整数突变**：`sigmoid((f_nyq−h·f0)/Δ)` 连续权重取代 `H=floor(...)`，消除逐帧金属声
+- **LPC 包络低阶 + 反射系数域时间平滑**：降低源 f0 痕迹（对照实验实测同共振峰不同 f0 最大差 8.05 dB），**不承诺消除**
+- **系数在反射系数/LSF 域插值**：`levinson_reflection` / `rc_to_lpc`，逐帧 `lfilter` 分块保持状态，等价时变 IIR 且稳定
+
+### 接法（业务代码只动了一处）
+
+`p6_svc.py` 仅为传递连续相位补了 `inputs["phase0"]` / `inputs["start"]`
+（`CommandAdapter` 的 ctx 本来就从 inputs 构造）；config 填：
+
+```yaml
+backends:
+  svc:
+    backend: command
+    supports_external_f0: true
+    f0_format: json
+    command: "python3 examples/math_svc.py --src {src} --dst {dst} --f0 {f0} --ref {ref} --mix {mix_ratio} --phase0 {phase0} --start {start}"
+params:
+  p6:
+    mix_ratio: 0.0
+    chunk_s: 20.0
+    crossfade_ms: 12.0
+```
+
+### 验证
+
+`examples/math_svc_f0_check.py --work <work_dir>` 生成 `math_svc_f0_check.json`：
+逐帧重提输出 f0，与 `build_curve_from_slots` 重建的注入曲线比半音误差，
+并跑一个自包含的「注入 ×2 → 输出高八度」反证。真歌（239.36s / 263 槽位 / 改 2 句）实测：
+
+| | 注入中位 | 输出中位 | 半音误差中位 | ±1st 占比 |
+| --- | --- | --- | --- | --- |
+| 句16 | 551.25 Hz | 551.25 Hz | 0.171 st | 0.853 |
+| 句34 | 461.10 Hz | 469.15 Hz | 0.171 st | 0.735 |
+
+八度反证 `output_median_ratio=2.0`、`passed=true`，`verdict=follows_injected_curve`。
+三份审计：`svc_effect_check` 从 `passthrough=true` 翻成 `false`
+（`identical_ratio=0.0188`、`corr=-0.0033`）、`f0_usage_check.output_changed=true`、
+`f0_curve_contract` 帧数 1010/1010、补帧 0、静音跳过 0。
+
+> **P90 偏大**（句34 19.05 st）来自逐帧 ACF 的倍频误判与注入曲线自身的
+> `f0_suspect`，不代表输出未跟随注入；整段谱主峰也不能用来判断（段内 f0 本就变化）。
+
+**边界**：`doctor` 仍判 `demo_only`，blocking 从 `[separate, align, f0, svc_passthrough]`
+变成 `[separate, align, f0]`。分离/对齐/f0 还是 builtin，注入曲线本身可能倍频错误 →
+模拟器会忠实产出「错旋律的歌唱」。这格验证的是**契约与第 4 层可证伪性**，不是出成品。
 
 ## 通用质量保障（不针对任何具体歌曲）
 
