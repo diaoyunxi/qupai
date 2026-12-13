@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import importlib
+import sys
 import time
 from pathlib import Path
 
 from .config import Config
 from .runtime import Context
 from .utils.fingerprint import config_fingerprint, stage_fingerprint
-from .utils.log import QupaiError, get_logger, log_event, set_event_log_dir
+from .utils.log import (QupaiError, StageCancelled, get_logger, log_event,
+                        set_event_log_dir)
 from .utils.reuse import validate_stage_artifacts
 from .utils.schema import read_json, write_json
 
@@ -73,15 +75,66 @@ def run_one(cfg: Config, name: str, skip: bool = False, force: bool = False) -> 
 
 
 def _load_state(work: Path) -> dict:
+    """读 state.json；损坏时自愈成干净结构并留痕，不让脏结构一路带下去。
+
+    旧实现只在「顶层是 dict」时原样返回：stages 若被写成 list / 字符串，
+    后面 `state["stages"][name] = ...` 会抛 TypeError（又是裸 traceback），
+    或把坏记录混进 fingerprint / reuse 判定。
+    """
     p = work / "state.json"
     if p.exists():
         try:
             data = read_json(p)
             if isinstance(data, dict):
+                stages = data.get("stages")
+                if not isinstance(stages, dict):
+                    if stages is not None:
+                        log_event("state", "warn", event="state_repaired",
+                                  reason="stages_not_dict",
+                                  got_type=type(stages).__name__)
+                    data["stages"] = {}
+                else:
+                    bad = [k for k, v in stages.items() if not isinstance(v, dict)]
+                    for k in bad:
+                        del stages[k]
+                    if bad:
+                        log_event("state", "warn", event="state_repaired",
+                                  reason="invalid_stage_records", stages=bad[:5])
                 return data
+            log_event("state", "warn", event="state_repaired", reason="not_dict")
         except QupaiError:
-            pass
+            log_event("state", "warn", event="state_repaired", reason="unreadable_json")
     return {"stages": {}}
+
+
+def _record_terminal(state: dict, work: Path, name: str, status: str, *,
+                     exc: QupaiError | None, fp: str, cfp: str, t0: float,
+                     error_type: str | None = None) -> None:
+    """阶段以 failed / cancelled 收尾时统一落盘，杜绝「上次 done」的假象。
+
+    失败路径和成功路径必须同样可观测：state.json 记状态、耗时、错误与指纹，
+    log.jsonl 记结构化事件，终端给可操作的下一步。
+    """
+    rec: dict = {
+        "status": status, "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "inputs_fingerprint": fp, "config_fingerprint": cfp,
+    }
+    if exc is not None:
+        rec.update({"error": str(exc), "hint": exc.hint or "", "code": exc.code})
+    if error_type:
+        rec["error_type"] = error_type
+    state["stages"][name] = rec
+    write_json(work / "state.json", state)
+    if status == "cancelled":
+        log_event(name, "warn", event="stage_cancelled",
+                  error=str(exc) if exc else "KeyboardInterrupt",
+                  elapsed_s=rec["elapsed_s"])
+    else:
+        log_event(name, "error", event="stage_failed",
+                  error=str(exc), hint=(exc.hint or "") if exc else "",
+                  elapsed_s=rec["elapsed_s"],
+                  **({"error_type": error_type} if error_type else {}))
 
 
 def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
@@ -127,21 +180,50 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
                 effective_skip = False
         try:
             res = run_one(cfg, name, skip=effective_skip, force=force)
+        except KeyboardInterrupt:
+            # Ctrl+C 不算「内部错误」，但必须留下 cancelled，而不是让 state
+            # 停留在上一次的 done、或连文件都没有。
+            _record_terminal(state, work, name, "cancelled", exc=None,
+                             fp=fp, cfp=cfp, t0=t0)
+            raise
+        except StageCancelled as exc:
+            # 交互式阶段用户主动放弃：语义同 cancelled（旧实现走 failed 分支）。
+            _record_terminal(state, work, name, "cancelled", exc=exc,
+                             fp=fp, cfp=cfp, t0=t0)
+            if exc.hint:
+                print(f"提示：{exc.hint}")
+            raise
         except QupaiError as exc:
             exc = enrich_error(name, exc)
-            state["stages"][name] = {
-                "status": "failed", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "error": str(exc), "hint": exc.hint or "",
-                "elapsed_s": round(time.perf_counter() - t0, 3),
-                "inputs_fingerprint": fp,
-                "config_fingerprint": cfp,
-            }
-            write_json(work / "state.json", state)
-            log_event(name, "error", event="stage_failed", error=str(exc), hint=exc.hint or "")
+            _record_terminal(state, work, name, "failed", exc=exc,
+                             fp=fp, cfp=cfp, t0=t0)
             if exc.hint:
                 print(f"提示：{exc.hint}")
             print(f"下一步：{NEXT_STEP.get(name, '检查该阶段输入与 config')}")
             raise
+        except Exception as exc:  # noqa: BLE001
+            # 未预期异常（上游模块 ImportError、numpy/soundfile 的 OSError、
+            # 阶段内部 KeyError 等）旧实现直接穿透：state.json 不写 failed、
+            # CLI 打印裸 traceback、退出码 1，断点续跑还以为一切正常。
+            # 包装成 QupaiError 走同一套落盘/提示，用 raise ... from 保留根因。
+            import traceback
+
+            tb = traceback.format_exc()
+            wrapped = QupaiError(
+                f"{name} 阶段发生未预期错误：{type(exc).__name__}: {exc}",
+                hint="这是框架未预期的异常，不是配置问题；完整 traceback 已打印并写入 "
+                     "work/log.jsonl 的 unexpected_exception 事件，检查该阶段输入与上游后端后重跑",
+                code=2,
+            )
+            wrapped = enrich_error(name, wrapped)
+            _record_terminal(state, work, name, "failed", exc=wrapped,
+                             fp=fp, cfp=cfp, t0=t0, error_type=type(exc).__name__)
+            log_event(name, "error", event="unexpected_exception",
+                      error_type=type(exc).__name__, traceback=tb[-4000:])
+            print(tb, file=sys.stderr)
+            print(f"提示：{wrapped.hint}")
+            print(f"下一步：{NEXT_STEP.get(name, '检查该阶段输入与 config')}")
+            raise wrapped from exc
         state["stages"][name] = {
             "status": "done", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "elapsed_s": round(time.perf_counter() - t0, 3), "result": res,

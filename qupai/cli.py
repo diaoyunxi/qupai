@@ -201,6 +201,14 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("已中断", file=sys.stderr)
         return 130
+    except Exception as exc:  # noqa: BLE001 - 最后一道防线，不把裸 traceback 丢给用户
+        import traceback
+
+        print(f"错误：未预期的内部错误（{type(exc).__name__}）：{exc}", file=sys.stderr)
+        print(traceback.format_exc(), file=sys.stderr)
+        print("提示：这不属于可预期的业务错误；请附上以上 traceback 反馈，"
+              "并检查 config 与 work_dir 下的产物是否完整", file=sys.stderr)
+        return 2
 
     print("完成：")
     for k, v in results.items():

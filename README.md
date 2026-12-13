@@ -662,7 +662,11 @@ python -m pytest -q
 16. D 组（`tests/test_group_d.py`）：改新词/参数后 `--skip` 拒绝复用并自动重跑、
     无关配置与无关上游不触发重跑、旧 state 无指纹向后兼容、逐阶段配置指纹能识别
     `partial_mismatch`、SVC 复制冒充时 P6 复用被拒、`f0_usage_check.json` 四层证据齐全、
-    `doctor` 打印念白排查链与验证边界。
+    `doctor` 打印念白排查链与验证边界；
+17. E 组（`tests/test_group_e.py`）：未预期异常写 `failed/error_type` 并包装成 `QupaiError`、
+    不残留上次 `done`、Ctrl+C 与 `StageCancelled` 写 `cancelled`、`stage_timer` 覆盖
+    `BaseException`、损坏 state.json 自愈后 `run()` 不再抛 TypeError、CLI 兜底返回 2、
+    `doctor` 列出阶段状态/非 done/链路未完成并给 `incomplete` 判定。
 
 ## 本次加固（相对初版）
 
@@ -883,6 +887,48 @@ P6 现在写 `work/f0_usage_check.json`，把这件事拆成四层：
 当 `svc_passthrough` 或第 4 层标为不可验证时，报告直接打印四阶段链路：
 P4 念白 → P5 锁时仍念白 → P6 唯一产生歌唱性 → P7 只搬运结果；
 并给出「产物指纹」状态与可执行下一步。详见下一节。
+
+## 失败与中断路径的完整性（E 组）
+
+A~D 组都在修成功路径：自检可信、配置生效、上游契约、复用一致性。
+E 组补上另一半——**任何终止方式都要留下可观测的 state.json 与 log.jsonl，
+绝不留下「上次 done」的假象**。零权重回归测试在 `tests/test_group_e.py`。
+
+**① 未预期异常不再裸穿透**
+`run()` 原先只 `except QupaiError`：`AdapterError` 是它的子类所以能被记下，
+但上游模块 `ImportError`、numpy/soundfile 的 `OSError`、阶段内部 `KeyError` 等
+会直接穿透，state.json 既不写 `failed`（可能还停在上一轮的 `done`）、
+`log.jsonl` 也没有 `stage_failed`，CLI 打印裸 traceback 且退出码 1。
+现在统一包装成 `QupaiError`：`status=failed` + `error_type` + 指纹 + `hint` + 耗时，
+打印完整 traceback 并写入 `unexpected_exception` 事件，`raise ... from` 保留根因，
+退出码回到约定的 2。`enrich_error` 的回退建议与「下一步」照常追加。
+
+**② Ctrl+C / 主动放弃写 `cancelled`，不写 `failed`**
+`KeyboardInterrupt`（BaseException）连 `stage_timer` 的 `except Exception` 都绕过了；
+`StageCancelled`（交互式阶段用户主动放弃）旧实现被当成 `QupaiError` 记成 `failed`。
+现在两者都走 `status=cancelled` + `stage_cancelled` 事件；
+`stage_timer` 改捕获 `BaseException`，中断也留一条结构化记录。
+
+**③ `state.json` 损坏时自愈**
+旧 `_load_state` 只在「顶层是 dict」时原样返回：`stages` 被写成 list、或某阶段记录
+不是 dict 时，后面 `state["stages"][name] = ...` 直接 TypeError（又是一串 traceback）。
+现在按字段修复并写 `state_repaired` 事件（附原因），顶层有效字段（如配置指纹）保留。
+
+**④ CLI 最后一道防线**
+`main()` 补兜底 `except Exception`：打印友好错误 + traceback + 反馈提示，返回 2，
+不把裸栈丢给用户。
+
+**⑤ `doctor` 把「跑没跑完」与「配置对不对」分开**
+旧版只看五类 backend 的失真体检，state.json 里躺着 `failed` 也照样谈质量。
+现在报告新增 `stage_status` / `incomplete_stages`，打印「阶段状态」「非 done」
+「链路未完成」三行；五类都是真模型、无硬缺陷却没跑完时，`verdict` 给 `incomplete`
+而不是 `model_dependent`，并提示先 `all` 补齐。
+
+**真歌对照实验**：派生配置让 TTS python 后端抛 `RuntimeError` → `p4 --force`
+`exit=2`、state 记 `failed/RuntimeError`、`log.jsonl` 有 `unexpected_exception`；
+中断实验 → `p5=cancelled`；写坏 `stages=["坏数据"]` → 自愈后 `run()` 正常完成；
+state 里留 `p3=failed`/`p4=cancelled` 时 `doctor` 明确列出非 done 与未完成阶段。
+恢复原配置 `all --force` 后七个阶段全 `done`、指纹一致。
 
 ## SVC 的逻辑与「念白」问题
 

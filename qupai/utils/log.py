@@ -101,10 +101,13 @@ def stage_timer(logger: logging.Logger, stage: str) -> Iterator[dict]:
     log_event(stage, "start")
     try:
         yield info
-    except Exception as exc:  # noqa: BLE001
+    except BaseException as exc:  # noqa: BLE001 - Ctrl+C 也要留结构化记录
         info["elapsed_s"] = round(time.perf_counter() - t0, 3)
         info["error"] = str(exc)
-        log_event(stage, "error", elapsed_s=info["elapsed_s"], error=str(exc))
+        log_event(stage, "error", elapsed_s=info["elapsed_s"],
+                  error=str(exc), exc_type=type(exc).__name__,
+                  event="stage_exception" if isinstance(exc, Exception)
+                  else "stage_interrupted")
         raise
     else:
         info["elapsed_s"] = round(time.perf_counter() - t0, 3)

@@ -205,11 +205,23 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
     current_cfp = config_fingerprint(cfg)
     fingerprint_status = "not_recorded"
     stale_stages: list[str] = []
+    stage_status: dict[str, str] = {}
+    incomplete_stages: list[str] = []
     st_path = Path(work) / "state.json"
     if st_path.exists():
         try:
             st = _read_json(st_path)
             entries = (st.get("stages") or {}) if isinstance(st, dict) else {}
+            # 阶段终止状态：失败/被中断/从未跑过的阶段一律如实列出。
+            # 旧版 doctor 只看 backend 体检，state.json 里躺着 failed 也照样
+            # 打印「配置没问题」——配置对不等于链路跑完。
+            if isinstance(entries, dict):
+                stage_status = {str(k): str((v or {}).get("status", "unknown"))
+                                for k, v in entries.items() if isinstance(v, dict)}
+                expected = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
+                incomplete_stages = [
+                    s for s in expected
+                    if stage_status.get(s) != "done"]
             recorded = [v.get("config_fingerprint") for v in entries.values()
                         if isinstance(v, dict) and v.get("config_fingerprint")]
             if not recorded:
@@ -248,8 +260,14 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
         blocking.append("tts_dry_content")
 
     if not blocking:
-        verdict = "model_dependent"
-        summary = "五类能力均非内置兜底且自检无硬缺陷；成品质量取决于接入模型，仍须人工试听验收"
+        if incomplete_stages:
+            verdict = "incomplete"
+            summary = ("五类能力均非内置兜底且自检无硬缺陷，但链路未跑完："
+                       + ", ".join(incomplete_stages)
+                       + "；此时不能讨论成品质量，先 `qupai --config <cfg> all` 跑完整")
+        else:
+            verdict = "model_dependent"
+            summary = "五类能力均非内置兜底且自检无硬缺陷；成品质量取决于接入模型，仍须人工试听验收"
     else:
         verdict = "demo_only"
         summary = ("当前配置含无权重兜底 / 假成功迹象，产物只能用于验证链路，不能当成品："
@@ -283,6 +301,8 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
         "checks": checks,
         "config_fingerprint": fingerprint_status,
         "stale_config_stages": stale_stages,
+        "stage_status": stage_status,
+        "incomplete_stages": incomplete_stages,
         "singing_chain": singing_chain,
         "recommendation": "逐格把 backends.<kind> 换成对应真实模型（见各 stage.fix）；"
                           "跨语言 / 整首全改 / 字数不等请改用 `qupai --config <cfg> lyric-edit` 旁路",
@@ -312,6 +332,18 @@ def format_quality_report(rep: dict[str, Any]) -> str:
     if stale:
         lines.append(f"    配置不一致的阶段：{', '.join(stale)}；"
                      "建议 `qupai --config <cfg> all --force` 统一重跑")
+    status = rep.get("stage_status") or {}
+    incomplete = rep.get("incomplete_stages") or []
+    if status:
+        bad = {k: v for k, v in status.items() if v != "done"}
+        lines.append("  阶段状态：" + (", ".join(f"{k}={v}" for k, v in sorted(status.items()))
+                                   if status else "无记录"))
+        if bad:
+            lines.append(f"    非 done：{', '.join(f'{k}={v}' for k, v in sorted(bad.items()))}；"
+                         "这些阶段的产物不能用 --skip 当成功结果复用")
+    if incomplete:
+        lines.append(f"  链路未完成：{', '.join(incomplete)}；"
+                     "先 `qupai --config <cfg> all` 补齐，再谈成品验收")
     if rep["blocking"]:
         lines.append("")
         lines.append("  需替换：" + ", ".join(rep["blocking"]))

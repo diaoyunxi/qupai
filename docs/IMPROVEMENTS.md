@@ -392,3 +392,45 @@ P7 只搬运结果，**唯一产生歌唱性的是 P6**。念白三种成因按�
 `mix_ratio` 不产生歌唱性，说话音色也不等于歌唱音色。
 框架的验证边界写进 `quality_report.json` / `f0_usage_check.json`，
 `verdict` 对无权重兜底与复制冒充一律 `demo_only`，不把 exit=0 当成品验收。
+
+---
+
+## 第十四节：失败与中断路径的完整性（E 组）
+
+第五批。A~D 组都聚焦成功路径（自检可信、配置生效、上游契约、复用一致性），
+E 组补上另一半：**任何终止方式都要留下可观测的 state.json 与 log.jsonl，
+绝不留下「上次 done」的假象**。全部是运行时契约，不含歌曲特例。
+
+| # | 旧问题 | 修复 |
+| --- | --- | --- |
+| E1 | `run()` 只 `except QupaiError`；上游 `ImportError` / numpy、soundfile 的 `OSError` / 阶段内部 `KeyError` 直接穿透，state.json 不写 failed（可能停在上一轮 done）、无 `stage_failed` 事件、CLI 裸 traceback 且退出码 1 | 统一包装成 `QupaiError`（code=2）：`status=failed` + `error_type` + 指纹 + hint + 耗时；打印完整 traceback 并写 `unexpected_exception` 事件；`raise ... from` 保留根因；`enrich_error` 回退建议与「下一步」照常追加 |
+| E2 | `KeyboardInterrupt`（BaseException）连 `stage_timer` 的 `except Exception` 都绕过；`StageCancelled`（用户主动放弃）被当成 `QupaiError` 记成 failed | 两者都走 `status=cancelled` + `stage_cancelled` 事件；`stage_timer` 改捕获 `BaseException`，普通异常写 `stage_exception`、中断写 `stage_interrupted` |
+| E3 | `_load_state` 只在「顶层是 dict」时原样返回：`stages` 为 list 或某阶段记录非 dict 时，`state["stages"][name] = ...` 抛 TypeError | 按字段自愈并写 `state_repaired` 事件（附 `reason`），保留顶层有效字段（如配置指纹） |
+| E4 | CLI `main` 无通用兜底，非业务异常直接抛栈 | 补 `except Exception`：友好错误 + traceback + 反馈提示，返回 2 |
+| E5 | `doctor` 只看五类 backend 体检，state.json 里有 failed 也照样谈质量 | 报告新增 `stage_status` / `incomplete_stages`，打印「阶段状态」「非 done」「链路未完成」；五类皆真模型、无硬缺陷却没跑完时 verdict 给 `incomplete`（而非 `model_dependent`），提示先 `all` 补齐 |
+
+新增统一落盘辅助 `_record_terminal()`：失败/取消与成功路径同样记录状态、耗时、
+指纹与结构化事件。成功分支保持原样不变。
+
+**真歌对照实验（239.36s / 263 槽位 / 改 2 句各 8 字，commit d12dd7a 之后）**
+
+- 派生配置把 `backends.tts` 换成抛 `RuntimeError("模拟上游模型未预期崩溃")` 的
+  python 后端，`p4 --force` → **exit=2**（旧行为是裸 traceback / exit=1），
+  state 记 `p4: failed / error_type=RuntimeError / inputs_fingerprint / config_fingerprint`，
+  `log.jsonl` 末尾事件 `stage_failed, unexpected_exception`（traceback 落盘）。
+- 内联调用 `pipeline.run` 抛 `KeyboardInterrupt` → `p5=cancelled`，无 `error` 字段，
+  末尾事件 `stage_cancelled`；`stage_timer` 对普通异常与中断分别留
+  `stage_exception` / `stage_interrupted`。
+- 把 state.json 写坏成 `{"stages": ["坏数据"]}` → `_load_state` 自愈成 `{}`、
+  保留顶层 `config_fingerprint`、`state_repaired` 事件带 `reason=stages_not_dict`；
+  随后 `run()` 正常完成而非 TypeError。
+- state 留 `p3=failed` / `p4=cancelled` 时 `doctor` 打印
+  `阶段状态：...`、`非 done：...`、`链路未完成：...`；恢复后七个阶段全 `done`。
+- 恢复原配置 `all --force` → **exit=0**；`doctor`：`产物指纹：与当前配置一致`、
+  `阶段状态：p1..p7=done`、`需替换：separate, align, f0, svc_passthrough`，
+  念白排查链与验证边界不变。A~D 组指标不变。
+
+**自检**：`pytest -q` **183 passed**（新增 `tests/test_group_e.py` 14 项），
+`compileall` 通过。特意验证「上次 done 这次炸了不残留 done」、
+「自愈后 run() 不再抛 TypeError」、「cancelled 不算 failed」，
+避免只测「错误被记下」而漏掉状态污染。
