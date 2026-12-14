@@ -152,12 +152,105 @@ def check_svc_acoustic_change(aligned: np.ndarray, vocals_new: np.ndarray,
     }
 
 
+def _is_side_only(cfg) -> bool:
+    """纯旁路配置：只有 lyric_edit backend，五类主链路 backend 全没配。"""
+    return bool(cfg.get("backends.lyric_edit.backend")) and not any(
+        cfg.get(f"backends.{k}.backend")
+        for k in ("separate", "align", "f0", "tts", "svc"))
+
+
+def build_side_quality_report(cfg, work: Path) -> dict[str, Any]:
+    """歌词编辑旁路专用体检：不套用 P1~P7 的五类 backend / 七阶段判定。
+
+    旁路刻意不做字数校验、不注入外部 f0，所以报告必须如实写「不提供逐帧保旋律
+    保证」，而不是按主链路的「五类均非内置兜底 → model_dependent」误判成等价。
+    """
+    from .fingerprint import config_fingerprint
+    from .schema import read_json
+
+    work = Path(work)
+    mp = work / "lyric_edit_manifest.json"
+    manifest = None
+    if mp.exists():
+        try:
+            manifest = read_json(mp)
+        except QupaiError:
+            manifest = {"unreadable": True}
+
+    warnings: list[str] = []
+    if manifest is None:
+        verdict = "incomplete"
+        summary = "歌词编辑旁路尚未产出 lyric_edit_manifest.json；先跑 `qupai --config <cfg> lyric-edit`"
+    else:
+        verdict = "side_path"
+        summary = ("歌词编辑旁路已产出成品；该链路不注入原曲 f0，不提供 P1–P7 的逐帧保旋律"
+                   "保证，质量取决于歌词编辑模型，必须用 ab_compare.wav 人工试听验收")
+        if manifest.get("mode") == "full_mix":
+            warnings.append("mode=full_mix：伴奏由模型生成，无法保证「不修改伴奏内容」")
+        if float(manifest.get("length_diff_s") or 0) > 0.01:
+            warnings.append(f"输出与参考时长偏差 {manifest['length_diff_s']}s，已 pad/trim 并写 review.json")
+        if manifest.get("external_f0_injected") is not False:
+            warnings.append("manifest 未明确声明 external_f0_injected=false，检查后端契约")
+
+    stage_status: dict[str, str] = {}
+    stale: list[str] = []
+    fp_status = "not_recorded"
+    st = work / "state.json"
+    if st.exists():
+        try:
+            data = read_json(st)
+            entries = (data.get("stages") or {}) if isinstance(data, dict) else {}
+            if isinstance(entries, dict):
+                stage_status = {str(k): str((v or {}).get("status", "unknown"))
+                                for k, v in entries.items() if isinstance(v, dict)}
+                cur = config_fingerprint(cfg)
+                stale = sorted(k for k, v in entries.items()
+                               if isinstance(v, dict) and v.get("config_fingerprint")
+                               and v["config_fingerprint"] != cur)
+                recorded = [v.get("config_fingerprint") for v in entries.values()
+                            if isinstance(v, dict) and v.get("config_fingerprint")]
+                fp_status = ("match" if not stale else
+                             "mismatch" if len(stale) == len(entries) else "partial_mismatch") \
+                    if recorded else ("match" if data.get("config_fingerprint") == cur else
+                                      "mismatch" if data.get("config_fingerprint") else "not_recorded")
+        except QupaiError:
+            fp_status = "unreadable"
+
+    return {
+        "path": "lyric-edit",
+        "verdict": verdict,
+        "summary": summary,
+        "stages": {"lyric_edit": {
+            "backend": str(cfg.get("backends.lyric_edit.backend") or "(未配置)"),
+            "weightless": False,
+            "mode": (manifest or {}).get("mode"),
+            "whole_song": (manifest or {}).get("whole_song"),
+            "segments_used": (manifest or {}).get("segments_used"),
+            "regions": (manifest or {}).get("regions"),
+            "external_f0_injected": (manifest or {}).get("external_f0_injected"),
+            "note": "整曲/跨语言/字数不等由模型一次完成；框架只做契约校验、可选局部替换与混音",
+        }},
+        "checks": {"lyric_edit_manifest.json": manifest or {}},
+        "blocking": [],
+        "warnings": warnings,
+        "config_fingerprint": fp_status,
+        "stale_config_stages": stale,
+        "stage_status": stage_status,
+        "incomplete_stages": [],
+        "recommendation": "验收 ab_compare.wav；若要逐帧保旋律保证，改回 P1–P7 主链路并接齐五类模型",
+    }
+
+
 def build_quality_report(cfg, work: Path) -> dict[str, Any]:
     """按当前 config 生成质量体检报告：哪些阶段是无权重兜底、会有什么失真、该换什么。
 
     通用逻辑，不含任何歌曲特例；docter / all 结束时都会落盘 quality_report.json。
+    纯旁路配置走 build_side_quality_report，不套用主链路的七阶段判定。
     """
     from .schema import read_json
+
+    if _is_side_only(cfg):
+        return build_side_quality_report(cfg, work)
 
     # 时间轴来源与 backend 类型是两条独立信息：
     # 填了 input.char_timestamps 时 P2 跳过对齐 adapter，字边界来自运行时标注，
@@ -309,7 +402,35 @@ def build_quality_report(cfg, work: Path) -> dict[str, Any]:
     }
 
 
+def _format_side_report(rep: dict[str, Any]) -> str:
+    lines = [f"质量体检（歌词编辑旁路）：{rep['verdict']} — {rep['summary']}", ""]
+    e = rep["stages"]["lyric_edit"]
+    lines.append(f"  [{e['backend']}] lyric_edit")
+    lines.append(f"      mode={e['mode']} / whole_song={e['whole_song']} / "
+                 f"segments_used={e['segments_used']} / regions={e['regions']}")
+    lines.append(f"      external_f0_injected={e['external_f0_injected']}（不提供逐帧保旋律保证）")
+    lines.append(f"      {e['note']}")
+    fp = rep.get("config_fingerprint", "not_recorded")
+    fp_text = {"match": "与当前配置一致",
+               "mismatch": "与当前配置不一致（用 --force 重跑）",
+               "partial_mismatch": "部分阶段由旧配置跑出",
+               "not_recorded": "未记录",
+               "unreadable": "state.json 不可读"}.get(fp, fp)
+    lines.append("")
+    lines.append(f"  产物指纹：{fp_text}")
+    if rep.get("stage_status"):
+        lines.append("  阶段状态：" + ", ".join(
+            f"{k}={v}" for k, v in sorted(rep["stage_status"].items())))
+    for w in rep.get("warnings") or []:
+        lines.append(f"  警告：{w}")
+    lines.append("")
+    lines.append("  " + rep["recommendation"])
+    return "\n".join(lines)
+
+
 def format_quality_report(rep: dict[str, Any]) -> str:
+    if rep.get("path") == "lyric-edit":
+        return _format_side_report(rep)
     lines = [f"质量体检：{rep['verdict']} — {rep['summary']}", ""]
     for kind, e in rep["stages"].items():
         tag = "无权重兜底" if e.get("weightless") else (e.get("backend") or "未配置")

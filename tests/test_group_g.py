@@ -227,3 +227,61 @@ def test_precheck_upstream_stderr_is_preserved(tmp_path, capsys):
     # PythonAdapter 会把导入/调用异常包成 AdapterError，hint/原异常信息可读
     assert "fake upstream failure" in str(c["detail"])
     assert c["error_type"] == "RuntimeError"
+
+
+# ---------------------------------------------------------------- 整曲旁路 + doctor
+from tests.test_lyric_edit import _base  # noqa: E402 - 复用旁路最小配置构造
+
+
+def test_doctor_on_side_only_config_does_not_require_main_backends(tmp_path, capsys):
+    """整曲全改配置只配 lyric_edit；doctor 不该报缺五类主链路 backend。"""
+    from qupai.utils.quality import build_quality_report, format_quality_report
+
+    base, p = _base(tmp_path, params={"whole_song": True,
+                                     "language": "zh/en/ja", "mode": "vocals"})
+    cfg = load_config(p, required_backends=("lyric_edit",))
+    rep = build_quality_report(cfg, cfg.work_dir)
+    assert rep["path"] == "lyric-edit"
+    assert rep["verdict"] == "incomplete"
+    assert "五类" not in rep["summary"]
+    assert "lyric-edit" in format_quality_report(rep)
+
+    rc = main(["--config", str(p), "doctor"])
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "缺少必填项 backends.separate.backend" not in out
+    assert "歌词编辑旁路" in out
+
+
+def test_side_quality_report_reads_whole_song_manifest(tmp_path):
+    """跑了整曲旁路后，体检要如实写 whole_song / 不注入 f0 / 无逐帧保旋律保证。"""
+    from qupai.pipeline import run
+    from qupai.utils.quality import build_quality_report
+
+    base, p = _base(tmp_path, params={"whole_song": True, "language": "zh/en/ja"})
+    cfg = load_config(p, required_backends=("lyric_edit",))
+    run(cfg, stage="lyric-edit")
+    rep = build_quality_report(cfg, cfg.work_dir)
+    assert rep["path"] == "lyric-edit" and rep["verdict"] == "side_path"
+    e = rep["stages"]["lyric_edit"]
+    assert e["whole_song"] is True
+    assert e["external_f0_injected"] is False
+    assert "逐帧保旋律" in rep["summary"]
+    assert rep["incomplete_stages"] == []
+    assert rep["config_fingerprint"] == "match"
+    assert main(["--config", str(p), "doctor"]) == 0
+    assert (cfg.work_dir / "quality_report.json").exists()
+    saved = json.loads((cfg.work_dir / "quality_report.json").read_text(encoding="utf-8"))
+    assert saved["path"] == "lyric-edit" and saved["verdict"] == "side_path"
+
+
+def test_side_quality_report_warns_on_full_mix(tmp_path):
+    from qupai.pipeline import run
+    from qupai.utils.quality import build_quality_report
+
+    base, p = _base(tmp_path, params={"whole_song": True, "mode": "full_mix"})
+    cfg = load_config(p, required_backends=("lyric_edit",))
+    run(cfg, stage="lyric-edit")
+    rep = build_quality_report(cfg, cfg.work_dir)
+    assert rep["verdict"] == "side_path"
+    assert any("full_mix" in w for w in rep["warnings"])

@@ -571,3 +571,51 @@ CLI 退出码、边界声明、只要求单类 backend、文本/时长覆盖）�
 `doctor` 仍 `demo_only`、blocking `[separate, align, f0]`。
 `config.example.yaml`、`README.md` 配置项表与自检清单同步补齐 5 个新键/项，
 `KEYSPEC` 与示例配置双向一致性复核通过。
+
+---
+
+## 第十八节：整曲全改实测 + 旁路 doctor 专用体检（H 组）
+
+**触发**：用真歌（239.36s / 39 句）跑一次整首全改，`whole_song: true` +
+39 句全改 + 24 句字数不等 + 8 句跨语言（zh/en/ja）。这正是主链路明确拒绝、
+B 方案旁路承接的场景。产物落在独立 `work_whole/`，不覆盖主链路 `work/`。
+
+**实跑数据（零权重假后端，波形由新词文本驱动，不是模型）**
+- `validate=0` → `lyric-edit=0`，`elapsed=32.901s`
+- `lyric_edit_raw.wav` / `vocals_new.wav` / `final.wav` / `ab_compare.wav` 全部
+  239.36s / 44.1k；`final.wav` 立体声、峰值 0.8389 无削波、与原曲等长
+- manifest：`mode=vocals / whole_song=True / segments_used=False / regions=0 /
+  external_f0_injected=False / length_diff_s=0.0`
+- 旁路未生成 `slots.json` / `slots_new.json` / `changed_lines.json` /
+  `aligned_dry.wav` / `align_boundaries.json` / `tts_dry.wav`，`state.json` 只有 `lyric-edit=done`
+- 主链路用同一份整曲歌词在 **P3 拒绝**（`exit=2`，"歌词包含拉丁字符"），
+  提示直接指向 `lyric-edit`；`all` 不会偷偷插入旁路
+- `lyric-edit --skip` 复用通过；`{text}` 含 523 字符 / 39 行 / 换行与空格，
+  经 `shlex.split` + 单 argv 元素替换安全传入
+
+**暴露并修复的两个代码问题**
+
+1. **`doctor` 对纯旁路配置误报缺五类 backend**：CLI 的 `_is_side_only_config`
+   嗅探原先只作用于 `validate`，`doctor` 仍按主链路 `required_backends` 校验，
+   直接 exit=2 并列出 5 个「缺少必填项」。现在 `doctor` 同样按旁路语义；
+   `build_quality_report` 新增 `_is_side_only` 分支 → `build_side_quality_report`：
+   读 `lyric_edit_manifest.json`、如实写 `whole_song` / `external_f0_injected` /
+   `verdict=side_path` / 「不提供逐帧保旋律保证」，`full_mix` 与时长偏差列为警告；
+   不套用五类 backend 判定、不按七阶段判 `incomplete`。`format_quality_report`
+   加 `_format_side_report` 分支。
+2. **失败提示重复两遍**：`pipeline.run()` 与 CLI 都打印 `提示：{hint}`，
+   且 `NEXT_STEP` 已并入 `enrich_error` 的 hint 又单打一行「下一步」。
+   给 `QupaiError` 加 `_hint_printed` 标志，pipeline 打印后置位，
+   CLI 两处 except 与 tts-precheck 分支都跳过已打印的 hint。
+   E 组「下一步：」自检保持通过。
+
+**验证**：`pytest` 226 → **229 passed**（新增 3 项：旁路 doctor 不要求五类 backend、
+整曲 manifest 体检、full_mix 警告）；`compileall` 通过；
+真歌整曲 `doctor` 打印 `side_path` 与 `external_f0_injected=False`；
+主链路 `doctor` 仍 `demo_only` / blocking `[separate, align, f0]`，
+`p3` 拒绝实验后已恢复为全 done，无残留 failed 状态。
+
+**边界（与之前一致，不因整曲跑通而放宽）**：旁路**不注入原曲 f0**，
+`external_f0_injected: false`，不提供逐帧保旋律保证；假后端是
+「按新词生成不同共振峰音节」的零权重 DSP，不是歌词编辑模型，
+不生成歌词、不换音色、不保旋律；成品必须接真模型并用 `ab_compare.wav` 验收。

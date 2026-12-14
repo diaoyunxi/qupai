@@ -22,6 +22,7 @@ class QupaiError(RuntimeError):
         self.message = message
         self.hint = hint
         self.code = code
+        self._hint_printed = False   # 已由内层打印过 hint 时，CLI 不再重复一层
 
 
 class StageCancelled(QupaiError):

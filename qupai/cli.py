@@ -148,8 +148,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     # 歌词编辑旁路不经过 P1~P7，不必要求那五类 backend；缺什么只按旁路契约报。
     # validate 对「纯旁路配置」也按旁路语义，否则只配了 lyric_edit 的用户无法 validate。
+    # 纯旁路配置对 validate / doctor 都按旁路语义：不该被要求补齐用不到的
+    # P1~P7 五类 backend（旧实现只对 validate 嗅探，doctor 会报缺 5 项）。
     side_stage = args.stage == "lyric-edit" or (
-        args.stage == "validate" and _is_side_only_config(args.config))
+        args.stage in ("validate", "doctor") and _is_side_only_config(args.config))
     precheck_stage = args.stage == "tts-precheck"
     if side_stage:
         print("配置校验模式：歌词编辑旁路（不要求 P1~P7 五类 backend）")
@@ -204,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             return exc.code
         except QupaiError as exc:
             print(f"错误：{exc}", file=sys.stderr)
-            if exc.hint:
+            if exc.hint and not getattr(exc, "_hint_printed", False):
                 print(f"提示：{exc.hint}", file=sys.stderr)
             return exc.code
         print(format_report(rep, cfg.work_dir))
@@ -223,12 +225,12 @@ def main(argv: list[str] | None = None) -> int:
         if exc.stderr:
             print(exc.stderr, file=sys.stderr)
         print(f"错误：{exc}", file=sys.stderr)
-        if exc.hint:
+        if exc.hint and not getattr(exc, "_hint_printed", False):
             print(f"提示：{exc.hint}", file=sys.stderr)
         return exc.code
     except QupaiError as exc:
         print(f"错误：{exc}", file=sys.stderr)
-        if exc.hint:
+        if exc.hint and not getattr(exc, "_hint_printed", False):
             print(f"提示：{exc.hint}", file=sys.stderr)
         return exc.code
     except KeyboardInterrupt:

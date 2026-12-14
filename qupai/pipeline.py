@@ -192,6 +192,7 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
                              fp=fp, cfp=cfp, t0=t0)
             if exc.hint:
                 print(f"提示：{exc.hint}")
+                exc._hint_printed = True
             raise
         except QupaiError as exc:
             exc = enrich_error(name, exc)
@@ -199,6 +200,7 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
                              fp=fp, cfp=cfp, t0=t0)
             if exc.hint:
                 print(f"提示：{exc.hint}")
+                exc._hint_printed = True
             print(f"下一步：{NEXT_STEP.get(name, '检查该阶段输入与 config')}")
             raise
         except Exception as exc:  # noqa: BLE001

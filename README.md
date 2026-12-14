@@ -300,6 +300,32 @@ backends:
 
 P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在直接指向这条命令。
 
+### 整曲全改示例与 doctor
+
+只配 `backends.lyric_edit` 即可对整首歌改词（**39 句全改 + 字数不等 + 跨语言**也照接）：
+
+```yaml
+params:
+  lyric_edit:
+    mode: vocals            # 模型只出人声，伴奏由本工具归一化混音
+    whole_song: true        # 忽略 segments，整条人声用模型输出
+    language: "zh/en/ja"    # 原样透传给上游
+backends:
+  lyric_edit:
+    backend: command
+    command: "python your_edit.py --dst {dst} --text {text} --duration {duration_hint_s} --whole {whole_song}"
+```
+
+```bash
+qupai --config whole.yaml lyric-edit
+qupai --config whole.yaml doctor        # 旁路专用体检，不要求五类主链路 backend
+```
+
+`doctor` 对纯旁路配置走 `build_side_quality_report`：打印 `mode / whole_song /
+segments_used / regions / external_f0_injected` 与 `side_path` 结论，明确写
+「不提供 P1–P7 的逐帧保旋律保证」；`mode=full_mix` 或时长偏差会列成警告。
+不再误报「缺少必填项 backends.separate.backend」，也不按主链路七阶段判 `incomplete`。
+
 ## 输入格式
 
 原歌词与新歌词都支持：
