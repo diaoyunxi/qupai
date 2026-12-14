@@ -534,3 +534,40 @@ review + warning。`align_boundaries.json` 新增 `boundary_error_ms`（不可�
 `[separate, align, f0]`、产物指纹一致；未改区间逐样本一致、成品 44.1k 立体声无削波。
 期间一次中途失败（覆盖度提高后 P90=35.3 超 30ms）被定位为**低置信误检混入硬断言**，
 改用高置信子集后实测 P90=7.34，属修检测而非放宽阈值。
+
+---
+
+## 第十七节：G 组——TTS 后端契约预检（含数学 SVC 远程核验）
+
+**远程核验**：`4ccc026`（`feat(mathsvc)`）是远程 `main=ad01d83` 的祖先，
+`git ls-files` 显示 `examples/math_svc.py`、`examples/math_svc_f0_check.py`、
+`qupai/utils/math_svc_core.py`、`tests/test_math_svc*.py` 均被跟踪，
+GitHub contents API 对三个关键路径返回 200 —— **数学 SVC 早已在远程，无需补交**。
+
+第八批新增 `qupai/tts_precheck.py` 与 CLI 子命令 `tts-precheck`，回应
+「换专业 TTS 能不能完全可用」此前没有一键验证入口的问题。
+只要求 `backends.tts`，不读 `work/` 产物，按与 P4 同构的 inputs 做一次单句试合成
+（文本默认取运行时 `input.new_lyrics` 第一句，可用 `--text` /
+`params.p4.precheck_text` 覆盖；控时提示默认 0.3s/字，可用 `--duration` /
+`params.p4.precheck_duration_s` 覆盖），落 `work/tts_precheck/`。
+
+11 项检查：`no_pitch_params`、`adapter_call`、`audio_written`、`finite`、
+`no_clipping`、`non_silent`、`sample_rate`、`duration_deviation`、
+`char_timestamps`、`dry_content`、`onset_measurability`。
+`verdict=pass|warning|fail`，fail 退出码 2；上游 stderr 原样透传；
+Python callable 的未预期异常也不裸穿透（与 E 组一致）；模块级 logger 加容错，
+避免宿主替换 stderr 后日志通道坏掉中断业务。
+
+**边界写进 `tts_precheck.json` 的 `limitations`**：只验证 P4 确定性契约，
+不验证音色/唱腔/是否真读出新歌词、不跑 P5/P6/P7、不产生成品，
+框架对第 4 层仍 `false`，无权重兜底时 `doctor` 仍 `demo_only`。
+`pass` 不等于「成品完全可用」，下一步明确要求 `all --force` + `doctor` + A/B 验收。
+
+**验证**：`pytest` 216 → **226 passed**（新增 `tests/test_group_g.py` 10 项：
+假后端通过、同构嗡嗡声被告警、不落盘与时长偏差被 fail、上游 stderr 透传、
+CLI 退出码、边界声明、只要求单类 backend、文本/时长覆盖）；
+`compileall` 通过。真歌配置实跑 `tts-precheck` **PASS**，11 项全过、0 失败 0 告警，
+起音覆盖度 0.625 / 高置信 0.625；`all --force` / `doctor` / `all --skip` 不受影响，
+`doctor` 仍 `demo_only`、blocking `[separate, align, f0]`。
+`config.example.yaml`、`README.md` 配置项表与自检清单同步补齐 5 个新键/项，
+`KEYSPEC` 与示例配置双向一致性复核通过。

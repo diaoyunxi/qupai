@@ -396,6 +396,8 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `p4.max_attempts` | int | 2 | 单句最多合成次数 |
 | `p4.speech_min_s` / `speech_confidence` | float | 1.0 / 0.35 | 参考音频说话判定：最短分析时长 / 自相关置信度 |
 | `p4.speech_f0_hz` / `speech_max_stable_s` | float | 220 / 0.6 | 说话判定：中位 f0 上限 Hz / 最长稳定音秒（不是歌曲音高） |
+| `p4.precheck_text` | str | "" | `tts-precheck` 测试文本，留空取 `input.new_lyrics` 第一句 |
+| `p4.precheck_duration_s` | float | 0.0 | `tts-precheck` 控时提示秒（0=按 0.3s/字自动） |
 | `p4.check_dry_content` | bool | true | 干声内容体检，写 `work/tts_content_check.json` |
 | `p4.require_distinct_syllables` | bool | false | 体检不合格时非 0 退出（默认只告警，避免误伤真 TTS 的同音字） |
 | `p5.crossfade_ms` | float | 7 | 切字交叉淡化 |
@@ -675,7 +677,9 @@ python -m pytest -q
 18. F 组（`tests/test_group_f.py`）：立体声伴奏保留（2ch 一路到成品）、响度迭代与达标回报、
     LRA 双向调整、true_peak 分块与 float32 链路、起音检测覆盖度/置信度/`error_ms` 语义、
     f0 启发式可关闭并留审计；
-19. 数学 SVC（`tests/test_math_svc.py`、`tests/test_math_svc_integration.py`）：
+19. G 组（`tests/test_group_g.py`）：TTS 契约预检——假后端通过 / 同构嗡嗡声被告警 /
+    不落盘与时长偏差被 fail / 上游 stderr 透传 / CLI 退出码 / 边界声明；
+20. 数学 SVC（`tests/test_math_svc.py`、`tests/test_math_svc_integration.py`）：
     相位口径一致/左端点口径对照、f0=0 哨兵不跨段插值、增益插值消阶跃、反射系数域稳定与
     凸组合、清音支路不带源 f0、输出 f0 跟随注入、八度反证、mix_ratio 真旋钮、谐波权重连续、
     wrapper 缺 `--phase0` 报错、P6 集成把 passthrough 翻成 false、第 4 层可证伪工具跑通。
@@ -1085,6 +1089,44 @@ params:
 **边界**：`doctor` 仍判 `demo_only`，blocking 从 `[separate, align, f0, svc_passthrough]`
 变成 `[separate, align, f0]`。分离/对齐/f0 还是 builtin，注入曲线本身可能倍频错误 →
 模拟器会忠实产出「错旋律的歌唱」。这格验证的是**契约与第 4 层可证伪性**，不是出成品。
+
+## TTS 后端契约预检（G 组）
+
+上一轮的问题「换个专业 TTS 能不能完全可用」，此前没有可执行的验证入口，只能靠
+`all` 整链路碰运气。现在：
+
+```bash
+qupai --config my.yaml tts-precheck
+qupai --config my.yaml tts-precheck --text 秋天 --duration 0.8
+```
+
+**只要求 `backends.tts`**，不需要 P1~P7 其它四类 backend，也不读任何 `work/` 产物。
+它按与 P4 完全同构的 `inputs` 做**一次单句试合成**，落盘到 `work/tts_precheck/`，
+逐项检查并写出 `work/tts_precheck.json`：
+
+| check | 判据 |
+| --- | --- |
+| `no_pitch_params` | 复核音高/旋律占位与 reverb/bgm 禁令；调用不传任何音高参数 |
+| `adapter_call` / `audio_written` | 后端正常返回 dict、WAV 真落盘（command/python 一视同仁） |
+| `finite` / `no_clipping` / `non_silent` / `sample_rate` | 波形有限、峰值 ≤0.9999、非全静音、统一 44.1k |
+| `duration_deviation` | 合成时长与 `duration_hint_s` 偏差 ≤ `p4.duration_tolerance` |
+| `char_timestamps` | 数量/单调/首尾覆盖合法，且跨度与干声时长一致（不合格只告警，P4 会回退 align） |
+| `dry_content` | `check_tts_dry_content` 逐字段点体检，认出「按字数造同构嗡嗡声」 |
+| `onset_measurability` | 起音实测覆盖度 / 高置信比，低于 `p5.min_onset_*` 下限即告警 |
+
+`verdict=pass|warning|fail`，有 fail 项以退出码 2 结束，并给可执行的下一步。
+上游 stderr 原样透传；配置可用 `--text` / `--duration` 或
+`params.p4.precheck_text` / `precheck_duration_s` 覆盖（默认文本来自运行时
+`input.new_lyrics` 第一句，不硬编码歌词）。
+
+**边界（报告 `limitations` 里逐条写明，不要误读）**：预检只验证 P4 的**确定性契约能过**，
+不验证音色、唱腔、咬字自然度，也管不了「声音里是否真读出新歌词」——声学内容由接入的
+TTS 保证；不跑 P5/P6/P7、不产生成品；旋律是否正确仍取决于 P2 提取的原曲 f0 与 P6
+是否真用外部曲线，框架对第 4 层的验证能力仍为 `false`。
+**`pass` ≠ 换专业 TTS 后成品完全可用**，之后仍要 `all --force` + `doctor` + `ab_compare.wav` 验收。
+
+真歌配置实跑（espeak-ng cmn 机械音）：`PASS`、11 项检查全过、0 失败 0 告警，
+起音覆盖度 0.625 / 高置信 0.625；`doctor` 仍 `demo_only`。
 
 ## 实现层修复（F 组）：保真度 / 响度 / 检测覆盖度 / 内存 / 启发式可替换
 

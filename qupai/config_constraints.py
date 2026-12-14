@@ -136,6 +136,7 @@ def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
         ("params.p7.reverb_wet", 0.0, 1.0, "混响湿度 0–1"),
         ("params.p2.preview_gain", 0.0, 1.0, "预览增益 0–1"),
         ("params.p4.speech_min_s", 0.5, 30.0, "参考音频最短分析时长 0.5–30s"),
+        ("params.p4.precheck_duration_s", 0.0, 60.0, "TTS 预检控时提示 0–60s（0=自动）"),
         ("params.p4.speech_confidence", 0.0, 1.0, "说话判定置信度 0–1"),
         ("params.p4.speech_f0_hz", 50.0, 1000.0, "说话判定中位 f0 上限 50–1000Hz"),
         ("params.p4.speech_max_stable_s", 0.1, 5.0, "说话判定最长稳定音 0.1–5s"),

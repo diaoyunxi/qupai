@@ -82,6 +82,8 @@ params:
     speech_confidence: 0.35     # float：说话判定的自相关置信度阈值（0~1）
     speech_f0_hz: 220.0         # float：说话判定的中位 f0 上限 Hz（不是歌曲音高）
     speech_max_stable_s: 0.6    # float：说话判定的最长稳定音上限秒
+    precheck_text: ""           # str：tts-precheck 的测试文本；留空取 input.new_lyrics 第一句
+    precheck_duration_s: 0.0   # float：tts-precheck 控时提示秒（0=按 0.3s/字自动）
     check_dry_content: true     # bool：干声内容体检，写 work/tts_content_check.json
     require_distinct_syllables: false
                                 # bool：体检不合格时非 0 退出（默认只告警，避免误伤真 TTS 的同音字）

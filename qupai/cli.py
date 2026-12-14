@@ -26,6 +26,7 @@ STAGE_HELP = {
     "all": "顺序运行 P1~P7",
     "validate": "只校验 config 并打印摘要",
     "doctor": "质量体检：按当前 backend 列出无权重兜底/假成功导致的已知失真与换模型建议",
+    "tts-precheck": "TTS 后端契约预检：单句试合成，不跑全链路即可验证 P4 契约（不证明成品可用）",
 }
 
 OVERRIDES = {
@@ -86,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_stage_args(sub.add_parser("all", help=STAGE_HELP["all"]), with_tui=True)
     add_stage_args(sub.add_parser("validate", help=STAGE_HELP["validate"]))
     add_stage_args(sub.add_parser("doctor", help=STAGE_HELP["doctor"]))
+    pre = sub.add_parser("tts-precheck", help=STAGE_HELP["tts-precheck"])
+    add_stage_args(pre)
+    pre.add_argument("--text", default=None,
+                     help="预检测试文本（默认取 input.new_lyrics 第一句或 params.p4.precheck_text）")
+    pre.add_argument("--duration", type=float, default=None,
+                     help="控时提示秒（默认 0.3s/字，或 params.p4.precheck_duration_s）")
     return parser
 
 
@@ -143,11 +150,15 @@ def main(argv: list[str] | None = None) -> int:
     # validate 对「纯旁路配置」也按旁路语义，否则只配了 lyric_edit 的用户无法 validate。
     side_stage = args.stage == "lyric-edit" or (
         args.stage == "validate" and _is_side_only_config(args.config))
+    precheck_stage = args.stage == "tts-precheck"
     if side_stage:
         print("配置校验模式：歌词编辑旁路（不要求 P1~P7 五类 backend）")
+    if precheck_stage:
+        print("配置校验模式：TTS 契约预检（只要求 backends.tts）")
+    required = ("tts",) if precheck_stage else (("lyric_edit",) if side_stage else None)
     try:
         cfg = load_config(args.config, overrides=_collect_overrides(args),
-                          required_backends=("lyric_edit",) if side_stage else None)
+                          required_backends=required)
     except ConfigError as exc:
         print(str(exc), file=sys.stderr)
         if exc.hint:
@@ -177,6 +188,28 @@ def main(argv: list[str] | None = None) -> int:
         print(format_quality_report(rep))
         print(f"\n报告已写入：{cfg.work_dir / 'quality_report.json'}")
         return 0
+
+    if stage == "tts-precheck":
+        from .tts_precheck import format_report, run as run_precheck
+
+        try:
+            rep = run_precheck(cfg, text=getattr(args, "text", None),
+                               duration_s=getattr(args, "duration", None))
+        except AdapterError as exc:
+            if exc.stderr:
+                print(exc.stderr, file=sys.stderr)
+            print(f"错误：{exc}", file=sys.stderr)
+            if exc.hint:
+                print(f"提示：{exc.hint}", file=sys.stderr)
+            return exc.code
+        except QupaiError as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            if exc.hint:
+                print(f"提示：{exc.hint}", file=sys.stderr)
+            return exc.code
+        print(format_report(rep, cfg.work_dir))
+        print(f"下一步：{rep['next_step']}")
+        return 2 if rep["verdict"] == "fail" else 0
 
     all_stages = stage == "all"
     insert_tui = bool(getattr(args, "tui", False) or getattr(args, "sub_tui", False)
