@@ -346,6 +346,8 @@ def run(ctx: Context) -> dict:
                 vibrato_rate=(float(ctx.param("f0.vibrato_min_hz", 4.0)),
                               float(ctx.param("f0.vibrato_max_hz", 8.0))),
                 vibrato_depth_st=float(ctx.param("f0.vibrato_max_depth_st", 1.0)),
+                enable_octave_fix=bool(ctx.param("f0.enable_octave_fix", True)),
+                enable_vibrato_merge=bool(ctx.param("f0.enable_vibrato_merge", True)),
             )
             e_mean = float(np.mean(en)) if en.size else 0.0
             slot = {

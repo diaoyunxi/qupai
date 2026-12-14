@@ -36,6 +36,8 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "params.f0.energy_floor": ("float", False, 0.002, "能量下限，低于此帧不算有声（float）"),
 
     "params.p1.allow_vocals_as_dry": ("bool", False, False, "未配置 dereverb 时是否允许直接用 vocals 当干声（bool，默认 false）"),
+    "params.p1.preserve_stereo_instrumental": ("bool", False, True,
+                                                "保留分离模型输出的立体声伴奏（bool；默认 true，2ch 一路保到成品，不再降混成伪立体声）"),
 
     "params.p2.chunk_s": ("float", False, 30.0, "长曲切片长度秒（float，默认 30，可调；须落在 5~300s）"),
     "params.p2.overlap_s": ("float", False, 2.0, "切片重叠秒（float，默认 2，可调；须满足 0 <= overlap < chunk_s/2）"),
@@ -59,6 +61,12 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "params.p5.stretch_max": ("float", False, 1.25, "最大伸缩比（float）"),
     "params.p5.dtw": ("bool", False, True, "是否启用 DTW 锁时（bool）"),
     "params.p5.stretch_method": ("str", False, "phase_vocoder", "伸缩算法（str：phase_vocoder|wsola）"),
+    "params.p5.min_onset_measurable_ratio": ("float", False, 0.5,
+                                              "起音实测覆盖度下限（float，0~1；低于则写 review + 告警，不把 30ms 断言当作有代表性）"),
+    "params.p5.min_onset_confidence": ("float", False, 0.6,
+                                        "起音落差置信度下限（float，0~1；低于视为软起音/内部起伏误检，不参与 P90 硬断言）"),
+    "params.p5.min_onset_strong_ratio": ("float", False, 0.25,
+                                         "高置信起音占比下限（float，0~1；低于则明确告警实测断言代表性不足）"),
 
     "params.p6.mix_ratio": ("float", False, 0.0, "SVC 特征检索混合比例（float，0~1；越大越像参考音色、咬字越糊）"),
     "params.p6.chunk_s": ("float", False, 20.0, "SVC 分片长度秒（float）"),
@@ -112,6 +120,10 @@ KEYSPEC: dict[str, tuple[str, bool, Any, str]] = {
     "params.p2.vad_max_gap_s": ("float", False, 0.35, "VAD 最大合并空洞秒（float，0~5；更长的静音保持断开，不分配字）"),
     "params.f0.octave_suppress": ("bool", False, True,
                                   "内置 f0 是否启用强峰候选择最低频率（bool；专治整段一致倍频，默认 true）"),
+    "params.f0.enable_octave_fix": ("bool", False, True,
+                                     "是否启用规则型倍频修正（bool；强真假声切换易误判时可关，notes 会明确记录）"),
+    "params.f0.enable_vibrato_merge": ("bool", False, True,
+                                        "是否启用规则型颤音合并（bool；强颤音可关，滑音保留不受影响）"),
     "params.p4.check_dry_content": ("bool", False, True, "P4 是否做干声内容体检（bool；写 tts_content_check.json）"),
     "params.p4.require_distinct_syllables": ("bool", False, False,
                                              "干声体检不合格时是否非 0 退出（bool；默认只告警，避免误伤真 TTS 的同音字）"),

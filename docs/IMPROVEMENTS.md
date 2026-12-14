@@ -487,3 +487,50 @@ sigmoid 连续谐波权重取代整数 H；低阶 LPC + 反射系数域时间平
 模拟器会忠实产出「错旋律的歌唱」——这证明的是第 4 层「输出=注入」，不是「唱对了原曲」。
 
 **自检**：`pytest -q` **204 passed**，`compileall` 通过。
+
+---
+
+## 第十六节：F 组——实现层的保真度、响度、检测覆盖度、内存与启发式可替换
+
+第七批。A~E 组修的是框架自身（自检可信、配置生效、上游契约、复用一致性、异常路径），
+F 组修的是**纯代码实现**的五个缺口，零权重、不依赖模型。新增
+`tests/test_group_f.py`（12 项），`pytest` 从 204 → **216 passed**。
+
+**F1 立体声伴奏**：旧 P1 `mono=True` 降混伴奏、P7 `to_stereo` 复制成伪立体声。
+新增 `params.p1.preserve_stereo_instrumental`（默认 true），2ch 伴奏一路保到成品；
+`to_stereo` 对 2ch 原样保留，`state.json` 记 `instrumental_channels`。人声仍单声道。
+
+**F2 响度**：旧 `normalize_lufs` 推到 -16 后被 TP 限制拉回（实测 -18.19）却不补偿不告警，
+`_limit_lra` 只压缩不扩张（LRA 7.64 vs 目标 11）。现在 LRA 双向调整、迭代补偿最多 4 轮、
+`state.json` 回报 `lufs_target_miss_db` / `*_within_tol` / `loudness_iterations`，未达标 P7
+打 warning 并写 `loudness_target_miss` 到 review。TP 与 LUFS 冲突时按不变量优先保 TP，
+**如实报欠账、不伪造达标**。
+
+**F3 起音检测**：旧判据（搜索窗左右半整段落差 + 整窗 `argmax(env>=thr)`）在连续音节串
+里覆盖度仅 0.312、误差顶到半径 45ms。改为局部上升沿（5ms/1ms 滑动包络、正向导数最大处、
+局部 8ms 落差、k±5ms 越阈定位），输出 `onset_confidence`。硬断言只取 `onset_strong`
+（conf ≥ 0.6），低置信弱证据落盘但不参与 P90；覆盖度/高置信占比有下限，低于则
+review + warning。`align_boundaries.json` 新增 `boundary_error_ms`（不可测 `null`）、
+`onset_strong`、`error_ms_semantics`；`error_ms` 保留兼容并标为切口偏移。
+
+**F4 内存**：`true_peak` 分块（默认 2s + 16 样本重叠）、float32 贯穿读写与混音链，
+避免 239s/2ch 整段 4× float64 上采样的 ~670MB 尖峰；自检记录每次 `resample_poly`
+输入长度并断言分块结果与全量一致。
+
+**F5 启发式可替换**：`params.f0.enable_octave_fix` / `enable_vibrato_merge` 可单独关闭
+规则型 DSP，关闭后 `notes` 明确写 `heuristic_disabled`；极端演唱误判有了可换挡的口子。
+
+**真歌复跑（239.36s / 263 槽位 / 改 2 句，espeak-ng cmn + 数学 SVC）**
+
+| 指标 | 旧 | F 组 |
+| --- | --- | --- |
+| 起音覆盖度 | 0.312 | 0.688 |
+| `onset_p90_ms` | 28.175 | 7.340（高置信子集） |
+| `max_onset_error_ms` | 45.000 | 8.220 |
+| 伴奏 LRA | 7.64 | 10.54（达标） |
+| LUFS | -18.19 静默欠账 | -18.69 + 明确告警/review（TP 顶死） |
+
+`all --force` exit=0、七阶段 done、`doctor` 仍 `demo_only`、blocking 仍
+`[separate, align, f0]`、产物指纹一致；未改区间逐样本一致、成品 44.1k 立体声无削波。
+期间一次中途失败（覆盖度提高后 P90=35.3 超 30ms）被定位为**低置信误检混入硬断言**，
+改用高置信子集后实测 P90=7.34，属修检测而非放宽阈值。

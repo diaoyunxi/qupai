@@ -44,7 +44,15 @@ def run(ctx: Context) -> dict:
                 hint="检查分离 adapter 是否按 inputs 里的目标路径写文件",
             )
         sr = int(ctx.cfg.get("sr", 44100))
-        ins = load_audio(instr_p, sr=sr, mono=True)
+        # 伴奏声道数由分离模型决定：2ch 就一路保到最终混音，不再降混成伪立体声。
+        # 人声仍固定单声道（f0 / 切字 / SVC 契约全部基于单声道）。
+        preserve = bool(ctx.param("p1.preserve_stereo_instrumental", True))
+        ins = load_audio(instr_p, sr=sr, mono=not preserve)
+        if ins.ndim == 2 and ins.shape[1] > 2:
+            raise QupaiError(
+                f"instrumental 有 {ins.shape[1]} 个声道，只支持 1/2 声道",
+                hint="分离模型请输出单声道或立体声伴奏；或设 params.p1.preserve_stereo_instrumental: false",
+            )
         voc = load_audio(voc_p, sr=sr, mono=True)
         check_no_clipping(ins, "instrumental")
         check_no_clipping(voc, "vocals")
@@ -56,7 +64,8 @@ def run(ctx: Context) -> dict:
         n = min(len(ins), len(voc))
         save_audio(instr_p, pad_or_trim(ins, n), sr)
         save_audio(voc_p, pad_or_trim(voc, n), sr)
-        info.update({"duration_s": round(n / sr, 3), "peak_instrumental": round(peak(ins), 4)})
+        info.update({"duration_s": round(n / sr, 3), "peak_instrumental": round(peak(ins), 4),
+                     "instrumental_channels": 1 if ins.ndim == 1 else int(ins.shape[1])})
 
         # 去混响 / 去和声：没有配置时不允许静默拿湿声当干声
         dereverb_cfg = ctx.cfg.get("backends.dereverb.backend")

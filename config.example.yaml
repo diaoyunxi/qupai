@@ -38,6 +38,8 @@ log_level: INFO                # str，DEBUG/INFO/WARNING/ERROR
 
 params:
   p1:
+    preserve_stereo_instrumental: true
+                                # bool：保留分离模型输出的立体声伴奏，2ch 一路保到成品（不再降混成伪立体声）
     allow_vocals_as_dry: false  # bool：未配置 dereverb 时是否允许直接用 vocals 当干声（不建议）
   f0:
     hop_s: 0.01                 # float：固定 10ms/帧（100fps），唯一不可调的核心不变量
@@ -46,6 +48,8 @@ params:
     max_hole_s: 0.05            # float：可线性插值的最长空洞
     octave_jump_ratio: 1.6      # float：倍频跳变判定比
     octave_suppress: true       # bool：内置 f0 强峰候选择最低频率，专治整段一致倍频（默认 true）
+    enable_octave_fix: true     # bool：规则型倍频修正开关；强真假声切换易误判时可关，notes 会明确记录
+    enable_vibrato_merge: true  # bool：规则型颤音合并开关；强颤音可关，滑音保留不受影响
     vibrato_min_hz: 4.0         # float：颤音最低频率
     vibrato_max_hz: 8.0         # float：颤音最高频率
     vibrato_max_depth_st: 1.0   # float：颤音最大深度（半音），超过视为滑音保留
@@ -88,6 +92,11 @@ params:
     stretch_max: 1.25           # float：最大伸缩比
     dtw: true                   # bool：是否 DTW 锁时
     stretch_method: phase_vocoder  # str：phase_vocoder 或 wsola
+    min_onset_measurable_ratio: 0.5
+                                # float：起音实测覆盖度下限（0~1）；低于则写 review + 告警
+    min_onset_confidence: 0.6   # float：起音落差置信度下限（0~1）；低于是软起音误检，不参与 P90 硬断言
+    min_onset_strong_ratio: 0.25
+                                # float：高置信起音占比下限（0~1）；低于则明确告警实测断言代表性不足
   p6:
     mix_ratio: 0.0              # float，0~1：特征检索混合比例；越大越像参考音色、咬字越糊（建议 0~0.3）
     chunk_s: 20.0               # float：SVC 分片长度

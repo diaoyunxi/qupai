@@ -10,7 +10,7 @@ from .runtime import Context
 from .utils.audio import (db, integrated_loudness, load_audio, normalize_lufs,
                           pad_or_trim, peak, save_audio, to_stereo, true_peak)
 from .utils.log import QupaiError, stage_timer
-from .utils.schema import line_intervals, read_json
+from .utils.schema import append_review, line_intervals, read_json
 
 STAGE = "p7"
 
@@ -64,7 +64,7 @@ def apply_builtin_reverb(x: np.ndarray, sr: int, wet: float = 0.12,
     """
     if wet <= 0:
         return x
-    y = np.array(x, dtype=np.float64, copy=True)
+    y = np.array(x, dtype=np.float32, copy=True)
     taps = DEFAULT_REVERB_TAPS if taps is None else taps
     for delay_ms, gain in taps:
         d = int(round(float(delay_ms) / 1000.0 * sr))
@@ -81,19 +81,27 @@ def mix_final(vocals: np.ndarray, instrumental: np.ndarray, sr: int = 44100,
               target_tp: float = -1.5, target_lra: float = 11.0) -> tuple[np.ndarray, dict]:
     """伴奏归一化后与人声混音，输出立体声，长度与伴奏一致。"""
     n = len(instrumental)
-    voc = pad_or_trim(np.asarray(vocals, dtype=np.float64), n) * float(vocal_gain)
+    voc = pad_or_trim(np.asarray(vocals, dtype=np.float32), n) * np.float32(vocal_gain)
     instr, info_instr = normalize_lufs(instrumental, sr, target_lufs, target_tp, target_lra)
-    mix = to_stereo(instr) + np.stack([voc, voc], axis=1)
+    # to_stereo 对已是 2ch 的伴奏原样保留声道内容（不再降混成伪立体声）
+    mix = np.asarray(to_stereo(instr) + np.stack([voc, voc], axis=1), dtype=np.float32)
     tp_limit = 10 ** (target_tp / 20.0)
     tp = true_peak(mix, sr)
     if tp > tp_limit and tp > 0:
-        mix *= tp_limit / tp
+        mix = np.asarray(mix * (tp_limit / tp), dtype=np.float32)
     p = peak(mix)
     if p > 0.999:
-        mix *= 0.999 / p
+        mix = np.asarray(mix * (0.999 / p), dtype=np.float32)
     info = {
-        "lufs_instrumental": round(info_instr.get("lufs_out", 0.0), 2),
-        "lra_instrumental": round(info_instr.get("lra_out", 0.0), 2),
+        "lufs_instrumental": round(float(info_instr.get("lufs_out", 0.0)), 2),
+        "lra_instrumental": round(float(info_instr.get("lra_out", 0.0)), 2),
+        "instrumental_channels": int(1 if np.asarray(instr).ndim == 1 else np.asarray(instr).shape[1]),
+        "lufs_target_miss_db": float(info_instr.get("lufs_target_miss_db", 0.0)),
+        "lufs_within_tol": bool(info_instr.get("lufs_within_tol", True)),
+        "lra_target_miss": float(info_instr.get("lra_target_miss", 0.0)),
+        "lra_within_tol": bool(info_instr.get("lra_within_tol", True)),
+        "lra_applied": bool(info_instr.get("lra_applied", False)),
+        "loudness_iterations": int(info_instr.get("iterations", 0)),
         "true_peak_db": round(db(true_peak(mix, sr)), 2),
         "peak": round(peak(mix), 4),
         "duration_s": round(n / sr, 3),
@@ -114,7 +122,7 @@ def build_ab(original: np.ndarray, new: np.ndarray, regions: list[tuple[int, int
         while pos < e:
             end = min(pos + seg, e)
             src = new if use_new else original
-            block = np.array(src[pos:end], dtype=np.float64, copy=True)
+            block = np.array(src[pos:end], dtype=np.float32, copy=True)
             # 与上一段「已写入的尾部」交叉淡化；out[pos:] 尚未写入，不能拿它当淡化起点
             f = min(fade, end - pos, pos - start)
             if f > 0:
@@ -155,7 +163,8 @@ def run(ctx: Context) -> dict:
         changed = [int(x) for x in read_json(work / "changed_lines.json")]
         vocals = load_audio(work / "vocals.wav", sr=sr, mono=True)
         vocals_new = load_audio(work / "vocals_new.wav", sr=sr, mono=True)
-        instrumental = load_audio(work / "instrumental.wav", sr=sr, mono=True)
+        instrumental = load_audio(work / "instrumental.wav", sr=sr,
+                                  mono=not bool(ctx.param("p1.preserve_stereo_instrumental", True)))
 
         shift_ms = float(np.clip(float(ctx.param("p7.boundary_shift_ms", 0.0)), -50.0, 50.0))
         shift_s = shift_ms / 1000.0
@@ -206,6 +215,23 @@ def run(ctx: Context) -> dict:
             target_lra=float(ctx.param("p7.lra", 11.0)),
         )
         save_audio(final_p, mix, sr)
+        if not mix_info.get("lufs_within_tol", True):
+            ctx.logger.warning(
+                "伴奏响度未达标：%+.2f LUFS（目标 %.1f，容差 0.5），TP %.2f dBTP 已顶到上限；"
+                "真峰值是硬约束（不削波、不改伴奏内容），如需更响请调 p7.true_peak 或先做上游限幅",
+                float(mix_info.get("lufs_target_miss_db", 0.0)),
+                float(ctx.param("p7.lufs", -16.0)), float(mix_info.get("true_peak_db", 0.0)))
+            append_review(work, [{
+                "type": "loudness_target_miss", "line": None, "idx": None,
+                "message": f"伴奏 LUFS 偏差 {mix_info.get('lufs_target_miss_db')} LU（TP 已顶到上限）",
+                "suggestion": "TP 与 LUFS 数学冲突时按不变量优先保 TP；可调 p7.true_peak "
+                              "或在上游做温和限幅后重跑 P7",
+            }])
+        if not mix_info.get("lra_within_tol", True):
+            ctx.logger.warning(
+                "伴奏 LRA 偏差 %+.2f（目标 %.1f），慢速增益包络已双向调整但受 TP 约束",
+                float(mix_info.get("lra_target_miss", 0.0)),
+                float(ctx.param("p7.lra", 11.0)))
 
         ab = build_ab(vocals, replaced, regions, sr,
                       float(ctx.param("p7.ab_segment_s", 2.0)),

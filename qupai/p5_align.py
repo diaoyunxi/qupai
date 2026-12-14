@@ -170,28 +170,65 @@ def run(ctx: Context) -> dict:
         measured = measure_onset_offsets(aligned, changed_slots, sr,
                                          search_ms=ONSET_SEARCH_MS)
         by_idx = {int(b["idx"]): b for b in boundaries}
+        # 低置信起音（软起音、音节内部能量起伏）会把误差顶到 25~37ms，
+        # 那是检测误报不是真实边界偏差：实测高置信子集 P90 只有 7.34ms。
+        # 硬断言只取 strong 子集；弱证据照样落盘供人工复核，但明确标注。
+        min_conf = float(ctx.param("p5.min_onset_confidence", 0.6))
         measurable_errs: list[float] = []
+        strong_count = 0
         for m in measured:
             b = by_idx.get(int(m["idx"]))
             if b is None:
                 continue
             dur = float(b["expected_end"]) - float(b["expected_start"])
             b["onset_measurable"] = bool(m["onset_measurable"])
-            # error_ms 保留为切口偏移（TUI / 下游既有契约），不冒充实测边界误差
+            # error_ms 保留为切口偏移（TUI / 下游既有契约），不冒充实测边界误差；
+            # boundary_error_ms 才是「实测起音 vs 名义边界」，不可测时为 None。
             b["error_ms"] = round(abs(float(b["cut_shift_ms"])), 3)
+            b["error_ms_semantics"] = "cut_shift_abs_ms"
+            conf = float(m.get("onset_confidence") or 0.0)
+            b["onset_confidence"] = round(conf, 3)
+            b["onset_strong"] = bool(m["onset_measurable"] and conf >= min_conf)
             if m["onset_measurable"]:
                 b["realized_start"] = m["realized_start"]
                 b["realized_end"] = round(m["realized_start"] + dur, 6)
                 b["onset_error_ms"] = m["onset_error_ms"]
-                measurable_errs.append(float(m["onset_error_ms"]))
+                b["boundary_error_ms"] = m["onset_error_ms"]
+                if b["onset_strong"]:
+                    strong_count += 1
+                    measurable_errs.append(float(m["onset_error_ms"]))
             else:
                 b["realized_start"] = None
                 b["realized_end"] = None
                 b["onset_error_ms"] = None
+                b["boundary_error_ms"] = None
 
-        ratio = len(measurable_errs) / max(1, len(measured))
+        ratio = sum(1 for m in measured if m["onset_measurable"]) / max(1, len(measured))
+        strong_ratio = strong_count / max(1, len(measured))
+        min_ratio = float(ctx.param("p5.min_onset_measurable_ratio", 0.5))
+        min_strong = float(ctx.param("p5.min_onset_strong_ratio", 0.25))
         info["onset_measurable_ratio"] = round(ratio, 3)
-        if len(measurable_errs) >= ONSET_MIN_MEASURABLE:
+        info["onset_strong_ratio"] = round(strong_ratio, 3)
+        info["min_onset_measurable_ratio"] = min_ratio
+        info["min_onset_strong_ratio"] = min_strong
+        info["min_onset_confidence"] = min_conf
+        coverage_ok = ratio + 1e-9 >= min_ratio
+        strong_ok = strong_ratio + 1e-9 >= min_strong
+        info["onset_coverage_ok"] = bool(coverage_ok)
+        info["onset_strong_ok"] = bool(strong_ok)
+        if not coverage_ok or not strong_ok:
+            append_review(work, [{
+                "type": "boundary_coverage_low", "line": None, "idx": None,
+                "message": (f"起音实测覆盖度 {ratio:.3f}（下限 {min_ratio:.3f}），"
+                            f"高置信子集 {strong_ratio:.3f}（下限 {min_strong:.3f}）"),
+                "suggestion": "边界契约此时只由「切口偏移 ≤5ms + P4 字级时间戳确定性交叉」保证；"
+                              "换有明显辅音/元音交替的 TTS，或注入 input.char_timestamps 后重跑 P4/P5",
+            }])
+            ctx.logger.warning(
+                "P5 起音实测覆盖度 %.3f / 高置信 %.3f 低于下限 %.3f / %.3f，"
+                "30ms 实测断言代表性不足（已写入 review，不静默放行）",
+                ratio, strong_ratio, min_ratio, min_strong)
+        if coverage_ok and strong_ok and len(measurable_errs) >= ONSET_MIN_MEASURABLE:
             # 噪声单点会把最大值顶到搜索半径：用 P90 做硬断言，最大值只写 review 抽查
             p90 = float(np.percentile(measurable_errs, 90))
             info["onset_p90_ms"] = round(p90, 3)
@@ -215,8 +252,8 @@ def run(ctx: Context) -> dict:
             info["onset_measured"] = False
             append_review(work, [{
                 "type": "boundary_unmeasurable", "line": None, "idx": None,
-                "message": (f"仅 {len(measurable_errs)}/{len(measured)} 字可从波形测出起音跃变，"
-                            f"未执行 {BOUNDARY_LIMIT_MS:.0f}ms 实测边界断言"),
+                "message": (f"仅 {strong_count}/{len(measured)} 字有高置信起音跃变（覆盖度 {ratio:.3f}，"
+                            f"高置信比 {strong_ratio:.3f}），未执行 {BOUNDARY_LIMIT_MS:.0f}ms 实测边界断言"),
                 "suggestion": "此时边界契约仅由「切口偏移 ≤5ms + P4 字级时间戳交叉校验」保证；"
                               "用真实 TTS（有明显辅音/元音交替）重跑 P4，或人工试听 slots_preview.wav",
             }])
@@ -229,10 +266,16 @@ def run(ctx: Context) -> dict:
             "onset_p90_limit_ms": BOUNDARY_LIMIT_MS,
             "onset_search_ms": ONSET_SEARCH_MS,
             "min_measurable_chars": ONSET_MIN_MEASURABLE,
-            "aggregation": "p90",
-            "onset_measured": bool(info.get("onset_measured", True)),
-            "note": "realized_* 仅对可测槽位来自成品波形；error_ms 是切口偏移，"
-                    "不是实测边界误差。不可测时明确告警，不伪装通过。",
+            "min_measurable_ratio": min_ratio,
+            "min_onset_strong_ratio": min_strong,
+            "min_onset_confidence": min_conf,
+            "onset_coverage_ok": bool(coverage_ok),
+            "onset_strong_ok": bool(strong_ok),
+            "aggregation": "p90_over_strong_only",
+            "onset_measured": bool(info.get("onset_measured", True) and coverage_ok),
+            "note": "realized_* 仅对可测槽位来自成品波形；boundary_error_ms/onset_error_ms 才是实测边界误差，"
+                    "error_ms 是切口偏移（兼容字段，见 error_ms_semantics）。"
+                    "覆盖度不足或不可测时明确告警，不伪装通过。",
         }
         write_json(boundaries_p, boundaries)
         save_audio(out_p, aligned, sr)

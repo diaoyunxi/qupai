@@ -481,47 +481,69 @@ def measure_onset_offsets(audio: np.ndarray, slots: list[dict], sr: int,
                           search_ms: float = 45.0) -> list[dict]:
     """对**成品音频**逐字测「起音跃变」，返回可落盘的审计记录。
 
-    不用「窗口内找能量最低点」：句首字左侧是静音、中间字两侧都有声，
-    低能量点会直接落到搜索半径边缘，误差被半径主导（旧实现的漏洞）。
+    旧实现用「搜索窗左半整段 vs 右半整段」的平均能量落差（el<0.55*er），
+    连续音节串里左半含前一个字的尾巴，落差永远不够 → 实测可测率只有
+    0.312；而 `argmax(env>=thr)` 会在窗口左端就命中，把误差顶到搜索半径
+    45ms。两处合起来就是「覆盖度低 + 最大值恒等于半径」。
 
-    这里只在**左右能量有明显落差**时判定为可测（measurable=True）：
-      left  = 名义起点前 5ms 以上，right = 名义起点后 5ms 以上
-      el < 0.55 * er 且 er > 0  → 存在起音跃变，取包络首次越过中值的位置
-    连续有声/恒定音量/全静音的槽位判为不可测，**不把名义值当实测值**。
-    调用方必须对不可测情况明确告警，不得静默当作通过。
+    现在改为**局部上升沿**检测：
+      1) 5ms 滑动 RMS 包络（1ms hop），
+      2) 在名义点 ±搜索半径内求包络正向导数最大处作为候选起音，
+      3) 只在候选点前 8ms / 后 8ms 做局部落差校验（el < 0.7*er），
+      4) 定位取候选点附近包络首次越过中值的位置，不跨整窗 argmax，
+      5) 落差比写 `onset_confidence` 供审计；不满足则明确标不可测，
+         `onset_error_ms` 为 None，绝不塞搜索半径当误差。
+    连续有声/恒定音量/全静音仍判不可测，**不把名义值当实测值**。
     """
     x = to_mono(audio)
     rad = max(1, int(round(search_ms * sr / 1000.0)))
-    win = max(16, int(round(0.005 * sr)))  # 5ms 滑动窗
+    win = max(16, int(round(0.005 * sr)))       # 5ms 包络窗
+    hop = max(1, int(round(0.001 * sr)))        # 1ms 包络 hop
+    local = max(8, int(round(0.008 * sr)))      # 8ms 局部落差对比窗
     out: list[dict] = []
     for s in slots:
         nominal = float(s["start"])
         c = int(round(nominal * sr))
         lo, hi = max(0, c - rad), min(len(x), c + rad)
-        seg = x[lo:hi]
+        seg = np.asarray(x[lo:hi], dtype=np.float32)
         rec: dict = {
             "idx": s.get("idx"),
             "expected_start": round(nominal, 6),
             "realized_start": None,
             "onset_error_ms": None,
+            "onset_confidence": None,
             "onset_measurable": False,
-            "method": "energy_rise",
+            "method": "local_energy_rise",
         }
         if seg.size >= 4 * win:
-            mid = max(win, min(c - lo, len(seg) - win))
-            left = seg[:max(0, mid - win)]
-            right = seg[min(len(seg), mid + win):]
-            if left.size and right.size:
-                el = float(np.sqrt(np.mean(left ** 2)))
-                er = float(np.sqrt(np.mean(right ** 2)))
-                if er > 1e-5 and el < 0.55 * er:
+            # 滑动 RMS 包络（与样本同分辨率，便于精确定位）
+            env = np.sqrt(np.convolve(np.asarray(seg ** 2, dtype=np.float64),
+                                      np.ones(win) / win, mode="same"))
+            # 正向导数最大处 = 最陡上升沿；只在名义点附近搜，不跑出窗外
+            grad = np.diff(env, prepend=env[0])
+            center = max(0, min(len(env) - 1, c - lo))
+            # 候选范围必须覆盖整个搜索半径：起音真的晚 35ms 时也要抓得到；
+            # 「不跨整窗 argmax」由下面 k±win 的局部越阈定位保证。
+            inner = max(1, rad - win)
+            a0, b0 = max(0, center - inner), min(len(env), center + inner)
+            k = a0 + int(np.argmax(grad[a0:b0])) if b0 > a0 else center
+            la, ra = max(0, k - local), min(len(seg), k + local)
+            la2, ra2 = max(0, k - 2 * local), min(len(seg), k)
+            if ra2 > la2 and ra > la:
+                el = float(np.sqrt(np.mean(np.asarray(seg[la2:ra2], dtype=np.float64) ** 2)))
+                er = float(np.sqrt(np.mean(np.asarray(seg[la:ra], dtype=np.float64) ** 2)))
+                if er > 1e-5 and el < 0.70 * er:
                     thr = el + 0.5 * (er - el)
-                    env = np.sqrt(np.convolve(seg ** 2, np.ones(win) / win, mode="same"))
-                    k = int(np.argmax(env >= thr))
-                    if 0 <= k < len(env):
-                        t = (lo + k) / sr
+                    # 只在候选上升沿附近找首次越阈，避免旧版整窗 argmax 落到半径端点
+                    q0, q1 = max(0, k - win), min(len(env), k + win)
+                    hits = np.flatnonzero(env[q0:q1] >= thr)
+                    kk = q0 + int(hits[0]) if hits.size else k
+                    t = (lo + kk) / sr
+                    err = abs(t - nominal) * 1000.0
+                    if err <= search_ms + 1e-6:
                         rec["realized_start"] = round(t, 6)
-                        rec["onset_error_ms"] = round(abs(t - nominal) * 1000.0, 3)
+                        rec["onset_error_ms"] = round(err, 3)
+                        rec["onset_confidence"] = round(1.0 - el / max(er, 1e-9), 3)
                         rec["onset_measurable"] = True
         out.append(rec)
     return out

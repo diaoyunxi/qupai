@@ -123,7 +123,11 @@ def test_p5_boundaries_are_measured_and_contract_is_auditable(tmp_path):
         else:
             assert item["realized_start"] is None and item["onset_error_ms"] is None
     assert res["max_cut_shift_ms"] <= 5.0 + 1e-3
-    assert res["boundary_contract"]["aggregation"] == "p90"
+    # F 组：P90 只取高置信起音子集，弱证据落盘但不参与硬断言
+    assert res["boundary_contract"]["aggregation"] == "p90_over_strong_only"
+    assert "min_onset_confidence" in res["boundary_contract"]
+    for item in b:
+        assert "onset_strong" in item and "error_ms_semantics" in item
     manifest = json.loads((work / "aligned_manifest.json").read_text(encoding="utf-8"))
     assert manifest["boundary_contract"]["cut_shift_max_ms"] == 5.0
 

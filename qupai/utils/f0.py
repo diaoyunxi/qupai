@@ -153,8 +153,15 @@ def postprocess_f0(f0: Iterable[float], confidence: Iterable[float] | None = Non
                    octave_ratio: float = 1.6,
                    energy_floor: float = 0.0,
                    vibrato_rate: tuple[float, float] = (4.0, 8.0),
-                   vibrato_depth_st: float = 1.0) -> dict:
-    """清洗逐帧 f0。返回 f0_hz / vuv / suspect / notes，帧长固定 hop_s。"""
+                   vibrato_depth_st: float = 1.0,
+                   enable_octave_fix: bool = True,
+                   enable_vibrato_merge: bool = True) -> dict:
+    """清洗逐帧 f0。返回 f0_hz / vuv / suspect / notes，帧长固定 hop_s。
+
+    enable_octave_fix / enable_vibrato_merge 让两条规则型启发式可被关闭或替换：
+    强颤音、真假声快速切换时误判需要人工复核，关掉后 notes 里会明确记一笔，
+    不做「悄悄跳过」。
+    """
     f0 = np.asarray(list(f0), dtype=np.float64)
     if f0.ndim != 1:
         raise ValueError("f0 必须是 1 维序列")
@@ -175,7 +182,10 @@ def postprocess_f0(f0: Iterable[float], confidence: Iterable[float] | None = Non
             raise ValueError(f"energy 长度 {len(en)} 与 f0 长度 {n} 不一致")
         valid &= en > energy_floor
 
-    fixed, suspect = _octave_fix(f0, valid, ratio=octave_ratio)
+    if enable_octave_fix:
+        fixed, suspect = _octave_fix(f0, valid, ratio=octave_ratio)
+    else:
+        fixed, suspect = f0.copy(), np.zeros(n, dtype=bool)
     med_win = max(3, int(round(median_ms / 1000.0 / hop_s)) | 1)
     logf = np.where(valid, np.log2(np.maximum(fixed, 1e-6)), np.nan)
     sm = _nanmedian_filter(logf, med_win)
@@ -186,9 +196,16 @@ def postprocess_f0(f0: Iterable[float], confidence: Iterable[float] | None = Non
     vuv = valid.astype(int)
     fixed = np.where(vuv > 0, fixed, 0.0)
 
-    merged, notes = _merge_vibrato(fixed, vuv, hop_s, rate_range=vibrato_rate,
-                                   max_depth_st=vibrato_depth_st)
+    if enable_vibrato_merge:
+        merged, notes = _merge_vibrato(fixed, vuv, hop_s, rate_range=vibrato_rate,
+                                       max_depth_st=vibrato_depth_st)
+    else:
+        merged, notes = fixed.copy(), []
     merged = np.where(vuv > 0, merged, 0.0)
+    if not enable_octave_fix:
+        notes = [{"type": "heuristic_disabled", "detail": "octave_fix 已关闭，倍频修正不执行"}] + notes
+    if not enable_vibrato_merge:
+        notes = [{"type": "heuristic_disabled", "detail": "vibrato_merge 已关闭，颤音合并不执行"}] + notes
     return {
         "f0_hz": np.round(merged, 4),
         "vuv": vuv,

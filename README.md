@@ -367,6 +367,7 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 
 | 键 | 类型 | 默认 | 含义 |
 | --- | --- | --- | --- |
+| `p1.preserve_stereo_instrumental` | bool | true | 保留分离模型输出的立体声伴奏，2ch 一路保到成品，不再降混成伪立体声 |
 | `p1.allow_vocals_as_dry` | bool | false | 无 dereverb 时是否允许湿声当干声（不建议） |
 | `f0.hop_s` | float | 0.01 | f0 帧移，固定 10ms（唯一不可调的核心不变量） |
 | `f0.confidence_threshold` | float | 0.03 | 置信度阈值，低于置 0 |
@@ -377,6 +378,7 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `f0.vibrato_max_depth_st` | float | 1.0 | 颤音最大深度（半音） |
 | `f0.energy_floor` | float | 0.002 | 能量下限 |
 | `f0.octave_suppress` | bool | true | 内置 f0 候选阶段回落基频，专治整段一致倍频 |
+| `f0.enable_octave_fix` / `enable_vibrato_merge` | bool | true / true | 规则型倍频修正 / 颤音合并开关；强颤音、真假声快切易误判时可关，关闭会在 notes 里明确记录 |
 | `p2.chunk_s` / `overlap_s` | float | 30 / 2 | 长曲切片与重叠（默认值可调：`5<=chunk_s<=300`、`0<=overlap<chunk_s/2`）。**f0 始终分片**；对齐是否分片另见 `chunked_align` |
 | `p2.chunked_align` | bool | true | 是否分片对齐（仅对真实对齐模型生效；`builtin` 或注入 `char_timestamps` 时不分片、不调用 adapter） |
 | `p2.preview_gain` | float | 0.25 | 预览正弦增益 |
@@ -401,6 +403,9 @@ P3 遇到「字数不等 / 跨语言 / 整首全改」时，回退提示现在�
 | `p5.stretch_min` / `max` | float | 0.8 / 1.25 | 伸缩比硬限制 |
 | `p5.dtw` | bool | true | 是否 DTW 锁时 |
 | `p5.stretch_method` | str | phase_vocoder | `phase_vocoder` 或 `wsola` |
+| `p5.min_onset_measurable_ratio` | float | 0.5 | 起音实测覆盖度下限（0~1），低于则写 review + 告警 |
+| `p5.min_onset_confidence` | float | 0.6 | 起音落差置信度下限；低于是软起音误检，不参与 P90 硬断言 |
+| `p5.min_onset_strong_ratio` | float | 0.25 | 高置信起音占比下限，低于则明确告警实测断言代表性不足 |
 | `p6.mix_ratio` | float | 0.0 | 特征检索混合比，0~1 |
 | `p6.chunk_s` | float | 20 | SVC 分片长度 |
 | `p6.crossfade_ms` | float | 12 | 分片拼接淡化（0~50ms，已接线生效） |
@@ -667,7 +672,10 @@ python -m pytest -q
     不残留上次 `done`、Ctrl+C 与 `StageCancelled` 写 `cancelled`、`stage_timer` 覆盖
     `BaseException`、损坏 state.json 自愈后 `run()` 不再抛 TypeError、CLI 兜底返回 2、
     `doctor` 列出阶段状态/非 done/链路未完成并给 `incomplete` 判定；
-18. 数学 SVC（`tests/test_math_svc.py`、`tests/test_math_svc_integration.py`）：
+18. F 组（`tests/test_group_f.py`）：立体声伴奏保留（2ch 一路到成品）、响度迭代与达标回报、
+    LRA 双向调整、true_peak 分块与 float32 链路、起音检测覆盖度/置信度/`error_ms` 语义、
+    f0 启发式可关闭并留审计；
+19. 数学 SVC（`tests/test_math_svc.py`、`tests/test_math_svc_integration.py`）：
     相位口径一致/左端点口径对照、f0=0 哨兵不跨段插值、增益插值消阶跃、反射系数域稳定与
     凸组合、清音支路不带源 f0、输出 f0 跟随注入、八度反证、mix_ratio 真旋钮、谐波权重连续、
     wrapper 缺 `--phase0` 报错、P6 集成把 passthrough 翻成 false、第 4 层可证伪工具跑通。
@@ -1077,6 +1085,77 @@ params:
 **边界**：`doctor` 仍判 `demo_only`，blocking 从 `[separate, align, f0, svc_passthrough]`
 变成 `[separate, align, f0]`。分离/对齐/f0 还是 builtin，注入曲线本身可能倍频错误 →
 模拟器会忠实产出「错旋律的歌唱」。这格验证的是**契约与第 4 层可证伪性**，不是出成品。
+
+## 实现层修复（F 组）：保真度 / 响度 / 检测覆盖度 / 内存 / 启发式可替换
+
+前五组修的是「自检能不能信、配置算不算数、上游脏数据、复用一致性、异常路径」，
+F 组修的是**纯代码实现本身**的五个缺口，全部零权重、不依赖模型。
+
+### F1 立体声伴奏不再被降混
+
+旧实现 P1 `mono=True` 把伴奏降成单声道，P7 `to_stereo` 再复制两遍，成品是伪立体声，
+原曲声像信息丢失。现在 `params.p1.preserve_stereo_instrumental`（默认 `true`）：
+分离模型输出 2ch 就一路保到最终混音，人声仍固定单声道（f0 / 切字 / SVC 契约基于单声道）。
+`to_stereo` 对已是 2ch 的数组原样保留，`state.json` 记 `instrumental_channels`。
+设 `false` 可回到旧行为做 A/B。
+
+### F2 响度目标：迭代补偿 + 达标回报，不静默欠账
+
+旧实现把伴奏推到 -16 LUFS 后，TP 限制再把整段增益拉回（实测 -18.19），
+既不补偿也不告警；`_limit_lra` 只压缩不扩张，LRA 7.64 vs 目标 11 也无人过问。现在：
+
+- LRA **双向**调整（窄动态扩张，ratio 上限 2.0 防止抬爆安静段）
+- 「补增益 → TP 限制」最多迭代 4 轮，直到 LUFS 进入 0.5 LU 容差或 TP 顶死
+- `state.json` 落 `lufs_target_miss_db` / `lufs_within_tol` / `lra_target_miss` /
+  `lra_within_tol` / `loudness_iterations`；未达标时 P7 打 warning 并写 `loudness_target_miss` 到 review
+
+**TP 是硬上限**：真峰值与 LUFS 数学冲突时按不变量优先保 TP（不削波、不改伴奏内容），
+把欠账如实报出来并给出口（调 `p7.true_peak` 或上游温和限幅），**不伪造达标**。
+真歌复跑：LRA 7.64 → **10.54**（达标），LUFS -18.69（TP 顶死，明确告警）。
+
+### F3 起音检测：覆盖度、置信度、字段语义
+
+旧判据用「搜索窗左半整段 vs 右半整段」能量落差，连续音节串里左半含前一字尾巴，
+可测率只有 0.312；`argmax(env>=thr)` 又会在窗口左端命中，把误差顶到搜索半径 45ms。
+现在改成**局部上升沿**：5ms/1ms 滑动包络 → 名义点 ±半径内正向导数最大处 →
+只在候选点前 8ms/后 8ms 做落差校验 → k±5ms 内首次越阈定位；落差比写 `onset_confidence`。
+
+- 宽口径覆盖度 0.312 → **0.688**
+- 低置信（软起音 / 音节内部起伏）是误报：真歌实测高置信子集 P90 仅 **7.34ms**，
+  低置信那些 25~37ms 属检测噪声。硬断言只取 `onset_strong`（conf ≥ `min_onset_confidence`），
+  弱证据照样落盘供人工复核但不参与 P90
+- 覆盖度 / 高置信占比低于下限时写 review + warning，**不把 30ms 断言当作有代表性**
+- `align_boundaries.json` 新增 `boundary_error_ms`（实测边界误差，不可测为 `null`）、
+  `onset_strong`、`onset_confidence`、`error_ms_semantics`；`error_ms` 保留兼容但明确标成切口偏移
+
+### F4 长曲内存
+
+`true_peak` 旧实现 `resample_poly(float64(x), 4, 1)` 整段 4× 上采样，239s/2ch 瞬时多吃约
+670MB。现在分块（默认 2s + 16 样本重叠吸收滤波器瞬态）、float32 贯穿读写与混音链
+（`load_audio` / `to_mono` / `to_stereo` / `_k_weight` / `mix_final` / `replace_regions` /
+`build_ab` / `apply_builtin_reverb`），结果与全量上采样一致（有专门自检记录每次
+`resample_poly` 的输入长度上限）。
+
+### F5 规则型启发式可替换
+
+`params.f0.enable_octave_fix` / `enable_vibrato_merge`（默认 `true`）可单独关闭倍频修正
+与颤音合并——强颤音、真假声快速切换时规则 DSP 容易误判。关闭后 `postprocess_f0` 的
+`notes` 明确写 `heuristic_disabled`，不是悄悄跳过；滑音保留、VUV、空洞插值不受影响。
+极端演唱仍建议人工复核 `review.json` 或改用 `input.char_timestamps` 精确时间轴。
+
+### 真歌复跑对照（`4ccc026` → F 组，239.36s / 263 槽位 / 改 2 句）
+
+| 指标 | 旧 | F 组 |
+| --- | --- | --- |
+| 起音实测覆盖度 | 0.312 | **0.688** |
+| `onset_p90_ms` | 28.175（勉强过） | **7.340**（高置信子集） |
+| `max_onset_error_ms` | 45.000（顶到半径） | **8.220** |
+| 伴奏 LRA | 7.64 | **10.54** |
+| LUFS 欠账 | 静默 | 明确告警 + review |
+| `instrumental_channels` | 未记录 | 落盘（本曲 builtin 分离为 1ch） |
+
+`pytest` **216 passed**，真歌 `all --force` / `doctor` 全通过，`doctor` 仍 `demo_only`、
+blocking 仍 `[separate, align, f0]`（模型没接的问题 F 组不碰，也不该碰）。
 
 ## 通用质量保障（不针对任何具体歌曲）
 

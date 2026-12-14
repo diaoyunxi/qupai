@@ -126,6 +126,9 @@ def _check_invariants(resolved: dict, flat: dict, problems: list[str]) -> None:
         )
     ranges = (
         ("params.p5.crossfade_ms", 5.0, 10.0, "切字交叉淡化 5–10ms"),
+        ("params.p5.min_onset_measurable_ratio", 0.0, 1.0, "起音实测覆盖度下限 0–1"),
+        ("params.p5.min_onset_confidence", 0.0, 1.0, "起音落差置信度下限 0–1"),
+        ("params.p5.min_onset_strong_ratio", 0.0, 1.0, "高置信起音占比下限 0–1"),
         ("params.p6.crossfade_ms", 0.0, 50.0, "SVC 分片拼接淡化 0–50ms"),
         ("params.p7.fade_ms", 10.0, 30.0, "句边界淡化 10–30ms"),
         ("params.p7.boundary_shift_ms", -50.0, 50.0, "边界微调 ±50ms"),

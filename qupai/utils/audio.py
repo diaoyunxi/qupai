@@ -57,16 +57,22 @@ def resample(x: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
 
 
 def to_mono(x: np.ndarray) -> np.ndarray:
-    x = np.asarray(x, dtype=np.float64)
-    return x.mean(axis=1) if x.ndim == 2 else x
+    """降混到单声道，保持 float32（长曲内存：不把整段提升到 float64）。"""
+    x = np.asarray(x, dtype=np.float32)
+    return x.mean(axis=1, dtype=np.float32) if x.ndim == 2 else x
 
 
 def to_stereo(x: np.ndarray) -> np.ndarray:
-    x = np.asarray(x, dtype=np.float64)
+    """升到立体声；**已经是 2ch 时原样保留声道内容**，不再降混复制。
+
+    旧实现强制 float64 且把单声道复制成两声道，原曲立体声伴奏的声像信息
+    在 P1 就被 mono=True 丢掉，成品是伪立体声。
+    """
+    x = np.asarray(x, dtype=np.float32)
     if x.ndim == 2:
         if x.shape[1] == 1:
             return np.repeat(x, 2, axis=1)
-        return x[:, :2]
+        return np.ascontiguousarray(x[:, :2])
     return np.stack([x, x], axis=1)
 
 
@@ -333,7 +339,7 @@ def _k_weight(x: np.ndarray, sr: int) -> np.ndarray:
     a0 = 1.0 + k / q + k * k
     b_hp = [1.0, -2.0, 1.0]
     a_hp = [1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]
-    return lfilter(b_hp, a_hp, y, axis=0)
+    return np.asarray(lfilter(b_hp, a_hp, y, axis=0), dtype=np.float32)
 
 
 def integrated_loudness(x: np.ndarray, sr: int = SR) -> float:
@@ -363,14 +369,29 @@ def integrated_loudness(x: np.ndarray, sr: int = SR) -> float:
     return float(-0.691 + 10 * np.log10(np.mean(np.asarray(powers)[keep])))
 
 
-def true_peak(x: np.ndarray, sr: int = SR) -> float:
-    x = np.asarray(x, dtype=np.float64)
-    if x.size == 0:
-        return 0.0
+def true_peak(x: np.ndarray, sr: int = SR, chunk_s: float = 2.0) -> float:
+    """4× 上采样真峰值；**分块**处理，避免一次性分配 4× 整段 float64。
+
+    旧实现 `resample_poly(float64(x), 4, 1)` 对 239s/2ch 会瞬时多吃
+    ~670MB，是整条链路最大的内存尖峰。分块时块间留 16 样本重叠吸收
+    多相滤波器瞬态，保证结果与全量上采样一致（有专门自检）。
+    """
     from scipy.signal import resample_poly
 
-    up = resample_poly(x, 4, 1, axis=0)
-    return float(np.max(np.abs(up)))
+    x = np.asarray(x, dtype=np.float32)
+    if x.size == 0:
+        return 0.0
+    n = len(x)
+    block = int(round(float(chunk_s) * sr))
+    block = max(1024, block)
+    pad = 16
+    best = 0.0
+    for start in range(0, n, block):
+        a = max(0, start - pad)
+        b = min(n, start + block + pad)
+        up = resample_poly(np.asarray(x[a:b], dtype=np.float64), 4, 1, axis=0)
+        best = max(best, float(np.max(np.abs(up))))
+    return best
 
 
 def loudness_range(x: np.ndarray, sr: int = SR) -> float:
@@ -396,49 +417,97 @@ def loudness_range(x: np.ndarray, sr: int = SR) -> float:
 
 
 def normalize_lufs(x: np.ndarray, sr: int = SR, target_lufs: float = -16.0,
-                   target_tp_db: float = -1.5, target_lra: float | None = None) -> tuple[np.ndarray, dict]:
-    """响度归一化 + 真峰值限制 + （可选）LRA 收敛。返回 (音频, 统计)。"""
-    x = np.asarray(x, dtype=np.float64)
-    info: dict[str, float] = {}
+                   target_tp_db: float = -1.5, target_lra: float | None = None,
+                   lufs_tol: float = 0.5, max_iter: int = 4) -> tuple[np.ndarray, dict]:
+    """响度归一化 + 真峰值限制 + （可选）LRA 双向收敛。返回 (音频, 统计)。
+
+    旧版：先推到 target LUFS，TP 限制再把整段增益拉回来，实测 -18.19 LUFS
+    却既不补偿也不告警；LRA 也只压缩不扩张。现在：
+      1) LRA 双向调整（压缩/扩张），
+      2) 迭代「补增益 → TP 限制」直到 LUFS 进入容差或 TP 顶死，
+      3) 无论是否达标都把 miss 写进 info，由调用方 warning，绝不静默。
+    TP 是硬上限（不削波、不改伴奏内容），与 LUFS 数学冲突时 TP 优先。
+    """
+    x = np.asarray(x, dtype=np.float32)
+    info: dict[str, float | bool | int] = {}
     info["lufs_in"] = integrated_loudness(x, sr)
-    gain_db = target_lufs - info["lufs_in"]
-    y = x * (10 ** (gain_db / 20.0))
     tp_limit = 10 ** (target_tp_db / 20.0)
-    tp = true_peak(y, sr)
-    if tp > tp_limit and tp > 0:
-        y *= tp_limit / tp
-    if target_lra is not None:
-        y = _limit_lra(y, sr, target_lra)
-        tp = true_peak(y, sr)
+    y = np.asarray(x * (10 ** ((target_lufs - float(info["lufs_in"])) / 20.0)),
+                   dtype=np.float32)
+
+    def clamp_tp(a: np.ndarray) -> tuple[np.ndarray, float]:
+        tp = true_peak(a, sr)
         if tp > tp_limit and tp > 0:
-            y *= tp_limit / tp
+            return np.asarray(a * (tp_limit / tp), dtype=np.float32), tp_limit / tp
+        return a, 1.0
+
+    y, _ = clamp_tp(y)
+    info["lra_applied"] = False
+    if target_lra is not None:
+        y, lra_before, lra_after = _limit_lra(y, sr, target_lra)
+        y, _ = clamp_tp(y)
+        info["lra_applied"] = True
+        info["lra_before"] = round(lra_before, 3)
+        info["lra_after_adjust"] = round(lra_after, 3)
+
+    iters = 0
+    for iters in range(1, int(max_iter) + 1):
+        cur = integrated_loudness(y, sr)
+        miss = float(target_lufs) - cur
+        if abs(miss) <= lufs_tol:
+            break
+        before, _ = clamp_tp(y)
+        # 只在 TP 还有余量时补；补完若被 TP 拉回原地则停止（真冲突）
+        boosted = np.asarray(y * (10 ** (miss / 20.0)), dtype=np.float32)
+        cand, scale = clamp_tp(boosted)
+        if scale < 1.0 - 1e-6 and integrated_loudness(cand, sr) <= cur + 0.05:
+            y = before
+            break
+        y = cand
+    info["iterations"] = iters
+
     info["lufs_out"] = integrated_loudness(y, sr)
-    info["true_peak_db"] = db(true_peak(y, sr))
+    info["lufs_target_miss_db"] = round(float(info["lufs_out"]) - float(target_lufs), 3)
+    info["lufs_within_tol"] = bool(abs(float(info["lufs_target_miss_db"])) <= lufs_tol)
+    tp = true_peak(y, sr)
+    info["true_peak_db"] = db(tp)
     info["lra_out"] = loudness_range(y, sr)
-    return y.astype(np.float32), info
+    if target_lra is not None:
+        info["lra_target_miss"] = round(float(info["lra_out"]) - float(target_lra), 3)
+        info["lra_within_tol"] = bool(abs(float(info["lra_target_miss"])) <= 1.0)
+    return np.asarray(y, dtype=np.float32), info
 
 
-def _limit_lra(x: np.ndarray, sr: int, target_lra: float) -> np.ndarray:
-    """用慢速增益包络压缩动态范围，向目标 LRA 靠拢（近似实现，统计结果会回报）。"""
-    x = np.asarray(x, dtype=np.float64)
+def _limit_lra(x: np.ndarray, sr: int, target_lra: float,
+               tol: float = 0.5, max_ratio: float = 2.0) -> tuple[np.ndarray, float, float]:
+    """用慢速增益包络**双向**调整动态范围，向目标 LRA 靠拢。
+
+    旧版只压缩（ratio≤1），实测 LRA 7.64 vs 目标 11 时什么都不做，
+    把"近似实现"当成达标。现在 current < target 时也扩张（ratio>1，
+    上限 max_ratio 防止把安静段抬爆），返回 (音频, 调整前 LRA, 调整后 LRA)。
+    """
+    x = np.asarray(x, dtype=np.float32)
     mono = to_mono(x)
     env = rms_envelope(mono, sr, hop_s=0.05)
     if env.size < 4:
-        return x
+        return x, 0.0, 0.0
     ldb = 20 * np.log10(np.maximum(env, 1e-8))
     sm = _smooth(ldb, max(1, int(round(1.0 / 0.05))))
     current = float(np.percentile(sm, 95) - np.percentile(sm, 10))
-    if current <= target_lra or current <= 1e-6:
-        return x
-    ratio = float(np.clip(target_lra / current, 0.3, 1.0))
+    if abs(current - target_lra) <= tol or current <= 1e-6:
+        return x, current, current
+    ratio = float(np.clip(target_lra / current, 0.3, max_ratio))
     center = float(np.median(sm))
-    reduced = center + (sm - center) * ratio
-    gain_db = reduced - sm
+    adjusted = center + (sm - center) * ratio
+    gain_db = adjusted - sm
     gain = 10 ** (gain_db / 20.0)
     hop = int(round(0.05 * sr))
-    gain_samples = np.repeat(gain, hop)
-    gain_samples = pad_or_trim(gain_samples, len(x))
-    return x * gain_samples
+    gain_samples = pad_or_trim(np.repeat(gain, hop), len(x))
+    gain_samples = np.asarray(gain_samples, dtype=np.float32)
+    if x.ndim == 2:
+        gain_samples = gain_samples[:, None]
+    y = np.asarray(x * gain_samples, dtype=np.float32)
+    return y, current, float(loudness_range(y, sr))
 
 
 def _smooth(x: np.ndarray, win: int) -> np.ndarray:
