@@ -53,6 +53,7 @@ class PythonAdapter(BaseAdapter):
 
     def run(self, inputs: dict[str, Any], params: dict[str, Any] | None = None) -> dict[str, Any]:
         params = dict(params or {})
+        snapshot = self._snapshot_outputs(inputs, params)
         sig = inspect.signature(self.fn)
         plist = list(sig.parameters.values())
         positional = [p for p in plist if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
@@ -92,7 +93,7 @@ class PythonAdapter(BaseAdapter):
             result["f0_hz"] = np.asarray(result["f0_hz"], dtype=np.float64)
         if "confidence" in result and not isinstance(result["confidence"], np.ndarray):
             result["confidence"] = np.asarray(result["confidence"], dtype=np.float64)
-        result.update(self._check_outputs(inputs, params))
+        result.update(self._check_outputs(inputs, params, snapshot))
         return result
 
     # ------------------------------------------------------------ 外部 f0
