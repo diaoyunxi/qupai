@@ -55,7 +55,27 @@ class BaseAdapter(abc.ABC):
     def describe(self) -> str:
         return f"{self.kind}:{self.backend_cfg.get('backend', '?')}"
 
-    def _check_outputs(self, inputs: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    def _snapshot_outputs(self, inputs: dict[str, Any], params: dict[str, Any]) -> dict[str, tuple[int, int]]:
+        """调用上游之前记录预期产物的 (mtime_ns, size)。
+
+        只看 exists() 会把上一次运行留下的旧文件当成「本次生成」：work 目录是可复用
+        的，--force 重跑或后端写错输出路径时，退出码 0 但没写出 {dst} 依然能通过检查，
+        旧音频会被当作新结果一路混进成品。这里给 _check_outputs 提供比对基线。
+        """
+        snap: dict[str, tuple[int, int]] = {}
+        for key in params.get("expected_outputs", []) or []:
+            p = inputs.get(key)
+            if not p:
+                continue
+            try:
+                st = Path(str(p)).stat()
+            except OSError:
+                continue  # 尚不存在，执行后存在即算本次生成
+            snap[key] = (st.st_mtime_ns, st.st_size)
+        return snap
+
+    def _check_outputs(self, inputs: dict[str, Any], params: dict[str, Any],
+                       snapshot: dict[str, tuple[int, int]] | None = None) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key in params.get("expected_outputs", []) or []:
             p = inputs.get(key)
@@ -68,5 +88,14 @@ class BaseAdapter(abc.ABC):
                     hint="检查上游命令的输出路径参数是否与 config 中的占位符一致；"
                          "不要让模型把结果写到临时目录后不拷贝",
                 )
+            if snapshot is not None and key in snapshot:
+                st = path.stat()
+                if (st.st_mtime_ns, st.st_size) == snapshot[key]:
+                    raise AdapterError(
+                        f"{self.kind} 适配器退出码为 0，但预期产物 {key}={path} 本次未被重新生成"
+                        "（沿用了上一次运行的旧文件）",
+                        hint="检查上游是否把结果写到命令模板里的输出占位（{dst}/{out_wav} 等）；"
+                             "删除该旧产物后重跑本阶段，不要把旧结果冒充本次输出",
+                    )
             out[key] = str(path)
         return out

@@ -55,6 +55,7 @@ class CommandAdapter(BaseAdapter):
             raise AdapterError(f"backends.{self.kind}.command 解析后为空")
 
         logger.debug("%s 执行：%s", self.kind, " ".join(shlex.quote(a) for a in argv[:12]))
+        snapshot = self._snapshot_outputs(inputs, params)
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout)
         except FileNotFoundError as exc:
@@ -78,7 +79,7 @@ class CommandAdapter(BaseAdapter):
                 hint="检查 config 里的 backend 命令/模块，以及模型权重路径、显存与依赖是否就绪",
                 stdout=proc.stdout, stderr=proc.stderr, returncode=proc.returncode,
             )
-        outputs = self._check_outputs(inputs, params)
+        outputs = self._check_outputs(inputs, params, snapshot)
         outputs.update({"stdout": proc.stdout, "stderr": proc.stderr})
         return outputs
 

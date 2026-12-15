@@ -90,7 +90,9 @@ def validate_slots(slots: Any, source: str = "slots.json", strict_frames: bool =
                 problems.append(f"idx={s['idx']} f0_hz[{j}] 必须是 >=0 的有限数值，实际 {f!r}")
                 break
         for j, u in enumerate(vuv):
-            if int(u) not in (0, 1):
+            # 不能用 int(u)：0.5 / 1.9 会被截断成 0 / 1 放行，非数值还会抛裸 ValueError，
+            # 破坏「一次性列出所有问题」的报错契约。
+            if not _is_num(u) or float(u) not in (0.0, 1.0):
                 problems.append(f"idx={s['idx']} vuv[{j}] 只能是 0/1，实际 {u!r}")
                 break
         if strict_frames:
