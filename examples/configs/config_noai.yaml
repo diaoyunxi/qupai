@@ -1,0 +1,71 @@
+# 示例 A：全程无 AI / 无权重（配 examples/configs/README.md 阅读）
+#
+# TTS = examples/espeak_tts.py（espeak-ng cmn 规则朗读，零模型）
+# SVC = examples/math_svc.py（数学模拟器，零权重）
+# separate / align / f0 = builtin 纯 DSP 兜底
+#
+# 用法：把下面 4 个 input.* 的 null 换成你的实际路径（或用 --set / QUPAI__* 覆盖），
+#       在仓库根目录运行：
+#   qupai --config examples/configs/config_noai.yaml validate
+#   qupai --config examples/configs/config_noai.yaml all --force
+#   qupai --config examples/configs/config_noai.yaml doctor
+#
+# 命令模板里的 ./examples/*.py 相对**运行时的当前工作目录**；不在仓库根目录跑就改成绝对路径。
+# 用途：验证 P1~P7 全部契约、f0 注入链路与第 4 层可证伪性；**不出成品**。
+input:
+  song: null                  # 必填：原曲音频
+  lyrics: null                # 必填：原歌词文本
+  new_lyrics: null            # 必填：新歌词文本（中文一字一槽，字数相等）
+  reference_voice: null       # 必填：参考音色干声
+  vocal_regions: null         # 可选：人声活跃段 JSON（绝对秒）；不填走自动 VAD
+work_dir: work_noai           # 相对本配置文件解析
+sr: 44100
+log_level: INFO
+
+params:
+  p1:
+    allow_vocals_as_dry: true # 未配 dereverb：湿声直接当 vocals_dry，P1 会告警 f0 质量下降
+  f0:
+    octave_suppress: true
+  p2:
+    chunk_s: 60.0
+    overlap_s: 2.0
+    preview_gain: 0.2
+    vad_percentile: 35.0
+    vad_min_region_s: 0.4
+    vad_max_gap_s: 0.35
+    char_duration_mode: energy # 无权重猜测的字长；成品应填 input.char_timestamps
+  p4:
+    duration_tolerance: 0.2
+    max_attempts: 2
+    check_dry_content: true
+    require_distinct_syllables: false
+  p6:
+    check_acoustic_change: true
+    require_acoustic_change: false
+    mix_ratio: 0.0
+    chunk_s: 20.0
+    crossfade_ms: 12.0
+  p7:
+    vocal_gain: 1.2
+    reverb_wet: 0.1
+
+backends:
+  separate:
+    backend: builtin          # 中置抵消，两轨互相泄漏（doctor 会列 blocking）
+  align:
+    backend: builtin          # 静音感知 VAD + 能量对齐，不是强制对齐模型
+  f0:
+    backend: builtin          # 自相关 + 倍频抑制，不是 RMVPE
+  tts:
+    backend: command
+    # 代码朗读：espeak-ng 的 cmn 普通话语音包，零权重 / 零网络 / 不传任何音高参数
+    command: "python3 ./examples/espeak_tts.py --text {text} --out {out_wav} --hint {duration_hint_s} --chars {char_json} --durations {char_durations_json} --attempt {attempt}"
+    params:
+      timeout_s: 300
+  svc:
+    backend: command
+    supports_external_f0: true # 数学 SVC 真的读 {f0} 曲线，不是复制输入
+    f0_format: json
+    # {phase0} 由框架按整曲 f0 逐样本累加给出；缺了 wrapper 直接报错，不静默从 0 开始
+    command: "python3 ./examples/math_svc.py --src {src} --dst {dst} --f0 {f0} --ref {ref} --mix {mix_ratio} --phase0 {phase0} --start {start}"

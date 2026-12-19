@@ -1,0 +1,77 @@
+# 示例 B：llama.cpp 的 TTS + audio.cpp 的 SVC（配 examples/configs/README.md 阅读）
+#
+# P4 = llama-tts（Qwen3-TTS-12Hz-Base 类 GGUF），经 examples/llama_cpp_tts.py 薄 wrapper
+# P6 = audio.cpp 的 audiocpp_cli --task svc，经 examples/audio_cpp_svc.py 契约适配层
+# separate / align / f0 仍是 builtin（要出成品请分别接 BS-RoFormer / 强制对齐 / RMVPE）
+#
+# 用法：把下面 4 个 input.* 的 null 换成你的实际路径；权重与可执行文件全部走
+#       **运行时环境变量**（见 README.md 的环境变量清单），不写死进命令模板。
+#       在仓库根目录运行：
+#   qupai --config examples/configs/config_cpp.yaml validate
+#   qupai --config examples/configs/config_cpp.yaml tts-precheck  # 先单验 P4 契约
+#   qupai --config examples/configs/config_cpp.yaml all --force
+#
+# 命令模板里的 ./examples/*.py 相对**运行时的当前工作目录**；不在仓库根目录跑就改成绝对路径。
+input:
+  song: null
+  lyrics: null
+  new_lyrics: null
+  reference_voice: null
+  vocal_regions: null
+  # model_dir: null           # 可选；填了就必须存在，会经 {model_dir} 传给 wrapper
+  # weights: []               # 可选：GGUF 路径列表，启动时查存在
+work_dir: work_cpp            # 相对本配置文件解析
+sr: 44100
+log_level: INFO
+
+params:
+  p1:
+    allow_vocals_as_dry: true
+  f0:
+    octave_suppress: true
+  p2:
+    chunk_s: 60.0
+    overlap_s: 2.0
+    preview_gain: 0.2
+    vad_percentile: 35.0
+    vad_min_region_s: 0.4
+    vad_max_gap_s: 0.35
+    char_duration_mode: energy
+  p4:
+    duration_tolerance: 0.2   # -n 只是帧数上限，偏差 >20% 会重合成一次
+    max_attempts: 2
+    check_dry_content: true
+    require_distinct_syllables: false
+    precheck_text: ""         # 留空取 input.new_lyrics 第一句
+    precheck_duration_s: 0.0
+  p6:
+    check_acoustic_change: true
+    require_acoustic_change: false
+    mix_ratio: 0.0            # 只传给 wrapper 作审计，不映射 audio.cpp 参数
+    chunk_s: 20.0
+    crossfade_ms: 12.0
+  p7:
+    vocal_gain: 1.2
+    reverb_wet: 0.1
+
+backends:
+  separate:
+    backend: builtin
+  align:
+    backend: builtin
+  f0:
+    backend: builtin
+  tts:
+    backend: command
+    # 命令模板绝不能出现 {pitch}/{f0}/{key}/{melody}；wrapper 也会拦 EXTRA_ARGS 里的音高参数。
+    # llama-tts 不返回字级时间戳 → 不写 {char_json}，框架自动回退 align adapter 再对一次。
+    command: "python3 ./examples/llama_cpp_tts.py --text={text} --out-wav={out_wav} --ref={ref} --duration-hint-s={duration_hint_s} --line-id={line_id} --attempt={attempt} --char-json={char_json}"
+    params:
+      timeout_s: 600
+  svc:
+    backend: command
+    supports_external_f0: true # 必须为 true，且 command 含 {f0}；否则 P6 直接 code=4 拒绝
+    f0_format: json            # 框架落盘 work/f0/f0_curve.json：{"hop_s":0.01,"f0_hz":[...]}
+    command: "python3 ./examples/audio_cpp_svc.py --src {src} --dst {dst} --f0 {f0} --ref {ref} --model-dir {model_dir} --mix {mix_ratio} --phase0 {phase0} --start {start} --chunk-index {chunk_index}"
+    params:
+      timeout_s: 3600

@@ -122,6 +122,32 @@ qupai --config my.yaml --set params.p2.chunk_s=45 p2 --set params.p2.overlap_s=2
 `--set` / `--skip` / `--force` 以及 `all` 的 `--tui` 两边都能写。
 两处都给 `--set` 时按先后顺序合并，**靠后的覆盖同名键**。
 
+### 可直接上手的两套示例配置
+
+`examples/configs/` 下有两份已跑通 `validate` 的配置模板，只含键名与注释、不含真实路径，
+把 4 个 `input.*` 换成你的素材即可（命令模板里的 `./examples/*.py` 相对**运行目录**，
+建议在仓库根目录执行）。完整环境变量与契约说明见 `examples/configs/README.md`。
+
+| 配置 | TTS (P4) | SVC (P6) | 需要权重 |
+| --- | --- | --- | --- |
+| `config_noai.yaml` | `examples/espeak_tts.py`（espeak-ng cmn 代码朗读） | `examples/math_svc.py`（数学模拟器） | 无 |
+| `config_cpp.yaml` | `examples/llama_cpp_tts.py`（llama.cpp `llama-tts`） | `examples/audio_cpp_svc.py`（audio.cpp `audiocpp_cli --task svc`） | 本地 GGUF |
+
+```bash
+# A：零权重全链路，用来验契约
+qupai --config examples/configs/config_noai.yaml validate
+qupai --config examples/configs/config_noai.yaml all --force
+
+# B：接本地 GGUF（权重路径走环境变量，见 examples/configs/README.md）
+qupai --config examples/configs/config_cpp.yaml tts-precheck
+```
+
+两套的 `separate / align / f0` 都是 `builtin` 兜底，`doctor` 仍会判 `demo_only`。
+⚠️ B 有个必须知道的契约冲突：audio.cpp 的 `soulx_singer` SVC 内部自带 RMVPE 提 pitch，
+公开文档没有「外部逐帧 f0 曲线」入口；`audio_cpp_svc.py` 因此要求用 `AUDIOCPP_F0_ARG`
+明确给出本地构建真实支持的参数名，否则**报错退出而不伪装成功**——内部提 f0 不等于
+接受外部 f0 条件。详见该目录 README。
+
 ## 交互式字级微调（TUI）
 
 位置：**P5 切好字之后、P6 注入原曲 f0 之前**。此时 `aligned_dry.wav` 已经是按字切分、
