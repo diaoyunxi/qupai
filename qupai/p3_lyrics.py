@@ -67,9 +67,11 @@ def apply_new_lyrics(slots: list[dict], new_text: str,
         )
 
     new_slots = [dict(s) for s in slots]
-    by_line: dict[int, list[dict]] = {}
-    for s in new_slots:
-        by_line.setdefault(int(s["line"]), []).append(s)
+    # 与上面的 group_by_line 保持同一排序口径（start, idx）：判定改词用的是
+    # 时间顺序，写入若按 slots.json 的原始列表顺序 zip，人工编辑过/外部对齐
+    # 模型返回乱序槽位时新词会被错位写到别的字上，而 validate_new_slots
+    # 只校验保留字段，察觉不到 char 顺序错乱。
+    by_line = group_by_line(new_slots)
 
     for nl in new_lines:
         lid = int(nl["line"])
