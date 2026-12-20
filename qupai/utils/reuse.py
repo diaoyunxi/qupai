@@ -79,6 +79,9 @@ def _check_wav(p: Path, sr: int, name: str, problems: list[str]) -> None:
         problems.append(f"{name} 采样率 {file_sr} != {sr}；应以 44.1 kHz 重新生成")
     if data.size == 0 or len(data) == 0:
         problems.append(f"{name} 为空音频；应重跑该阶段")
+        # 后续 np.max / 声道检查对空数组会抛 ValueError，被上层当成
+        # 「无法读取」并中断本文件剩余的校验；空音频本身就是定论，直接返回。
+        return
     if not np.all(np.isfinite(data)):
         problems.append(f"{name} 含 NaN/Inf；应删除后重跑该阶段")
     if name in ("final.wav", "ab_compare.wav"):
