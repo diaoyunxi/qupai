@@ -229,7 +229,9 @@ def run(cfg: Config, stage: str | None = None, all_stages: bool = False,
         state["stages"][name] = {
             "status": "done", "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "elapsed_s": round(time.perf_counter() - t0, 3), "result": res,
-            "reuse_validated": bool(skip and not reuse_problems),
+            # 用 effective_skip 而非原始 skip：--force 时 skip 仍为 True，
+            # 但这次是强制重跑，不能把 state 写成「复用校验通过」。
+            "reuse_validated": bool(effective_skip),
             "inputs_fingerprint": fp,
             "config_fingerprint": cfp,
         }
